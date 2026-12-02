@@ -1,0 +1,6 @@
+{
+  "name": "Khảo sát An toàn Không gian mạng — THPT Tân Lược",
+  "description": "Hệ thống khảo sát trắc nghiệm sau quán triệt Tài liệu tập huấn hỗ trợ học sinh tương tác an toàn trên không gian mạng (QĐ 3308/QĐ-BGDĐT) tích hợp Google Sheets và Dashboard thống kê tiến độ.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
