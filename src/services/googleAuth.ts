@@ -13,8 +13,14 @@ export const SCOPES = [
   'https://www.googleapis.com/auth/drive.metadata.readonly',
 ];
 
-const app = getApps().length > 0 ? getApps()[0] : initializeApp(firebaseConfig);
-const auth = getAuth(app);
+const app = (() => {
+  try {
+    return getApps().length > 0 ? getApps()[0] : initializeApp(firebaseConfig);
+  } catch {
+    return null;
+  }
+})();
+const auth = app ? getAuth(app) : null;
 
 const provider = new GoogleAuthProvider();
 for (const scope of SCOPES) {
@@ -29,6 +35,9 @@ export const initAuth = (
   onAuthSuccess?: (user: User, token: string) => void,
   onAuthFailure?: () => void
 ) => {
+  if (!auth) {
+    return () => {};
+  }
   return onAuthStateChanged(auth, (user: User | null) => {
     if (user) {
       if (cachedAccessToken) {
@@ -45,6 +54,9 @@ export const initAuth = (
 };
 
 export const googleSignIn = async (): Promise<{ user: User; accessToken: string }> => {
+  if (!auth) {
+    throw new Error('Đăng nhập Google không khả dụng trên tên miền tĩnh này. Vui lòng dùng Apps Script Web App.');
+  }
   try {
     isSigningIn = true;
     const result = await signInWithPopup(auth, provider);
@@ -62,6 +74,8 @@ export const googleSignIn = async (): Promise<{ user: User; accessToken: string 
 export const getAccessToken = (): string | null => cachedAccessToken;
 
 export const logout = async (): Promise<void> => {
-  await auth.signOut();
+  if (auth) {
+    await auth.signOut();
+  }
   cachedAccessToken = null;
 };

@@ -18,11 +18,17 @@ import {
 } from './analytics';
 import {
   DEFAULT_LIVE_SHEET,
+  buildPublicCsvExportUrl,
+  buildPublicGvizJsonUrl,
   extractSpreadsheetGid,
   extractSpreadsheetId,
   buildScoreAndAttemptsRangeValues,
   buildSingleRowUpsertPlan,
+  mergeParticipantsProgress,
+  parseAppsScriptRosterResponse,
+  parseGvizJsonToParticipants,
 } from './googleSheets';
+import { resolveStaticAssetUrl } from '../config/staticConfig';
 
 test('Question bank matches official PDF Section IV answer key (20 staff + 20 student)', () => {
   assert.equal(STAFF_QUESTIONS.length, 20);
@@ -274,3 +280,82 @@ test('Google Sheets URL parser and F:H sync range builder write max score + late
   assert.equal(singlePlan.timestampDisplay, '30/11/2026 11:05:06');
   assert.equal(singlePlan.attemptsDisplay, '2');
 });
+
+test('Static GitHub Pages helpers parse GViz JSON, Apps Script doGet rows, merge progress, and resolve /Khaosat3308v2/ paths', () => {
+  // Public URL builders always include gid for default live sheet
+  const csvUrl = buildPublicCsvExportUrl(DEFAULT_LIVE_SHEET.spreadsheetUrl);
+  assert.ok(csvUrl.includes('/export?format=csv&gid=1037928379'));
+  const gvizUrl = buildPublicGvizJsonUrl(DEFAULT_LIVE_SHEET.spreadsheetUrl);
+  assert.ok(gvizUrl.includes('/gviz/tq?tqx=out:json&headers=1&gid=1037928379'));
+
+  // Parse Google Visualization JSON setResponse payload
+  const gvizSample = `/*O_o*/google.visualization.Query.setResponse(${JSON.stringify({
+    status: 'ok',
+    table: {
+      cols: [
+        { label: 'Đối tượng Khảo sát' },
+        { label: 'Tên lớp/Tổ CM' },
+        { label: 'Họ và tên' },
+        { label: 'Ngày sinh' },
+        { label: 'Giới tính' },
+        { label: 'Điểm đánh giá' },
+        { label: 'Thời gian khảo sát' },
+        { label: 'Số lần khảo sát' },
+      ],
+      rows: [
+        {
+          c: [
+            { v: 'Học sinh' },
+            { v: '10A1' },
+            { v: 'Biện Nguyễn Trùng Dương' },
+            { v: '22/04/2011' },
+            { v: 'Nam' },
+            { v: '20/20 (10đ)' },
+            { v: 'Date(2026,11,2,7,6,55)', f: '02/12/2026 07:06:55' },
+            { v: 2, f: '2' },
+          ],
+        },
+      ],
+    },
+  })});`;
+
+  const fromGviz = parseGvizJsonToParticipants(gvizSample);
+  assert.equal(fromGviz.length, 1);
+  assert.equal(fromGviz[0].fullName, 'Biện Nguyễn Trùng Dương');
+  assert.equal(fromGviz[0].bestScore, 20);
+  assert.equal(fromGviz[0].attempts, 2);
+  assert.ok(fromGviz[0].lastSubmittedAt);
+
+  // Parse Apps Script doGet `{ ok: true, rows: [...] }` payload
+  const fromScript = parseAppsScriptRosterResponse({
+    ok: true,
+    rows: [
+      ['Đối tượng Khảo sát', 'Tên lớp/Tổ CM', 'Họ và tên', 'Ngày sinh', 'Giới tính', 'Điểm đánh giá', 'Thời gian khảo sát', 'Số lần khảo sát'],
+      ['Học sinh', '10A1', 'Biện Nguyễn Trùng Dương', '22/04/2011', 'Nam', '18/20 (9đ)', '02/12/2026 08:00:00', '3'],
+    ],
+  });
+  assert.equal(fromScript.length, 1);
+  assert.equal(fromScript[0].bestScore, 18);
+  assert.equal(fromScript[0].attempts, 3);
+
+  // Merging existing (20/20, 2 attempts) with incoming (18/20, 3 attempts, newer time) keeps 20/20, 3 attempts, and newer time!
+  const merged = mergeParticipantsProgress(fromGviz, fromScript, true);
+  assert.equal(merged[0].bestScore, 20);
+  assert.equal(merged[0].attempts, 3);
+  assert.equal(merged[0].lastSubmittedAt, fromScript[0].lastSubmittedAt);
+
+  // Subpath asset URL resolution for root `/`, relative `./`, and GitHub Pages `/Khaosat3308v2/`
+  assert.equal(
+    resolveStaticAssetUrl('assets/aistudio/Kh_o_s_t_6f80aa75', './'),
+    './assets/aistudio/Kh_o_s_t_6f80aa75'
+  );
+  assert.equal(
+    resolveStaticAssetUrl('/assets/aistudio/Kh_o_s_t_6f80aa75', '/Khaosat3308v2/'),
+    '/Khaosat3308v2/assets/aistudio/Kh_o_s_t_6f80aa75'
+  );
+  assert.equal(
+    resolveStaticAssetUrl('assets/aistudio/Kh_o_s_t_6f80aa75', '/Khaosat3308v2'),
+    '/Khaosat3308v2/assets/aistudio/Kh_o_s_t_6f80aa75'
+  );
+});
+

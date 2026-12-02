@@ -25,6 +25,14 @@ import {
   type DriveSpreadsheetFile,
   type SheetTabInfo,
 } from '../utils/googleSheets';
+import {
+  downloadResultsCsvClient,
+  getFullParticipantsForAdminSync,
+  importParticipantsStatic,
+  loadPublicSheetStatic,
+  syncStaticSurveyData,
+  updateStaticSheetConfig,
+} from '../services/staticDataService';
 import type { DashboardAnalytics, Participant, PublicParticipantSummary, SheetConfig } from '../types/survey';
 
 interface GoogleSheetsPanelProps {
@@ -44,7 +52,12 @@ interface GoogleSheetsPanelProps {
   onClose?: () => void;
 }
 
-const APPS_SCRIPT_TEMPLATE = `function parseScore20_(raw) {
+const APPS_SCRIPT_TEMPLATE = `function getTargetSheet_() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  return ss.getSheetByName("HocSinh") || ss.getSheets()[0];
+}
+
+function parseScore20_(raw) {
   var str = String(raw || "").trim().replace(",", ".");
   if (!str) return -1;
   var frac = str.match(/^(\\d+(?:\\.\\d+)?)\\s*\\/\\s*20/);
@@ -54,34 +67,47 @@ const APPS_SCRIPT_TEMPLATE = `function parseScore20_(raw) {
   return num <= 10 ? Math.round((num / 10) * 20) : Math.round(num);
 }
 
-function doPost(e) {
-  var data = JSON.parse(e.postData.contents);
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
-  var sheet = ss.getSheetByName("HocSinh") || ss.getSheets()[0];
-  // Dùng getDisplayValues() để Ngày sinh luôn là chuỗi đúng định dạng DD/MM/YYYY hoặc DD-MM-YYYY
+// Đọc trực tiếp danh sách nguồn + kết quả (hỗ trợ cả file Google Sheet riêng tư)
+function doGet() {
+  var sheet = getTargetSheet_();
   var rows = sheet.getDataRange().getDisplayValues();
-  // Bảo đảm đúng tiêu đề cột F, G, H
-  if (!rows[0][5]) sheet.getRange(1, 6).setValue("Điểm đánh giá");
-  if (!rows[0][6]) sheet.getRange(1, 7).setValue("Thời gian khảo sát");
-  if (!rows[0][7]) sheet.getRange(1, 8).setValue("Số lần khảo sát");
-  for (var i = 1; i < rows.length; i++) {
-    var rowUnit = String(rows[i][1] || "").trim();
-    var rowName = String(rows[i][2] || "").trim();
-    var rowDob  = String(rows[i][3] || "").trim();
-    if (rowUnit === data.unit && rowName === data.fullName && (!data.dob || !rowDob || rowDob === data.dob)) {
-      var existingScore20 = parseScore20_(rows[i][5]);
-      var incomingScore20 = Number(data.bestScore);
-      if (!isFinite(existingScore20) || existingScore20 < 0 || incomingScore20 >= existingScore20) {
-        sheet.getRange(i + 1, 6).setValue(data.bestScoreDisplay);
+  return ContentService
+    .createTextOutput(JSON.stringify({ ok: true, sheetName: sheet.getName(), rows: rows }))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+// Ghi trực tiếp điểm cao nhất (cột F), thời gian mới nhất (cột G), số lần (cột H)
+function doPost(e) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var data = JSON.parse(e.postData.contents);
+    var sheet = getTargetSheet_();
+    var rows = sheet.getDataRange().getDisplayValues();
+    if (!rows[0][5]) sheet.getRange(1, 6).setValue("Điểm đánh giá");
+    if (!rows[0][6]) sheet.getRange(1, 7).setValue("Thời gian khảo sát");
+    if (!rows[0][7]) sheet.getRange(1, 8).setValue("Số lần khảo sát");
+    for (var i = 1; i < rows.length; i++) {
+      var rowUnit = String(rows[i][1] || "").trim();
+      var rowName = String(rows[i][2] || "").trim();
+      var rowDob  = String(rows[i][3] || "").trim();
+      if (rowUnit === data.unit && rowName === data.fullName && (!data.dob || !rowDob || rowDob === data.dob)) {
+        var existingScore20 = parseScore20_(rows[i][5]);
+        var incomingScore20 = Number(data.bestScore);
+        if (!isFinite(existingScore20) || existingScore20 < 0 || incomingScore20 >= existingScore20) {
+          sheet.getRange(i + 1, 6).setValue(data.bestScoreDisplay);
+        }
+        sheet.getRange(i + 1, 7).setValue(data.latestSubmittedAtDisplay || data.submittedAt || "");
+        var existingAttempts = parseInt(rows[i][7], 10) || 0;
+        sheet.getRange(i + 1, 8).setValue(Math.max(existingAttempts + 1, Number(data.attempts) || 1));
+        SpreadsheetApp.flush();
+        return ContentService.createTextOutput(JSON.stringify({ ok: true, row: i + 1 })).setMimeType(ContentService.MimeType.JSON);
       }
-      // Luôn cập nhật thời gian khảo sát mới nhất vào cột G
-      sheet.getRange(i + 1, 7).setValue(data.latestSubmittedAtDisplay || data.submittedAt || "");
-      var existingAttempts = parseInt(rows[i][7], 10) || 0;
-      sheet.getRange(i + 1, 8).setValue(Math.max(existingAttempts, Number(data.attempts) || 1));
-      return ContentService.createTextOutput(JSON.stringify({ ok: true, row: i + 1 })).setMimeType(ContentService.MimeType.JSON);
     }
+    return ContentService.createTextOutput(JSON.stringify({ ok: false, reason: "not_found" })).setMimeType(ContentService.MimeType.JSON);
+  } finally {
+    lock.releaseLock();
   }
-  return ContentService.createTextOutput(JSON.stringify({ ok: false, reason: "not_found" })).setMimeType(ContentService.MimeType.JSON);
 }`;
 
 export const GoogleSheetsPanel: React.FC<GoogleSheetsPanelProps> = ({
@@ -182,19 +208,13 @@ export const GoogleSheetsPanel: React.FC<GoogleSheetsPanelProps> = ({
         );
       }
 
-      const saveRes = await fetch('/api/admin/import-source', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          participants,
-          spreadsheetUrl: file.webViewLink,
-          sheetName: defaultTab,
-          sourceLabel: `Google Drive · ${meta.title} (${defaultTab})`,
-          preserveExistingProgress: preserveExisting,
-        }),
+      const saveData = importParticipantsStatic({
+        participants,
+        spreadsheetUrl: file.webViewLink,
+        sheetName: defaultTab,
+        sourceLabel: `Google Drive · ${meta.title} (${defaultTab})`,
+        preserveExistingProgress: preserveExisting,
       });
-      const saveData = await saveRes.json();
-      if (!saveRes.ok) throw new Error(saveData.error || 'Lỗi lưu dữ liệu nguồn.');
 
       onDataUpdated({
         participants: saveData.participants,
@@ -243,18 +263,11 @@ export const GoogleSheetsPanel: React.FC<GoogleSheetsPanelProps> = ({
         meta.sheets.find((s) => s.title === selectedTab)?.title || meta.sheets[0]?.title || '';
       setSelectedTab(defaultTab);
 
-      await fetch('/api/admin/config', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          spreadsheetUrl: sheetUrl.trim(),
-          sheetName: defaultTab,
-        }),
-      })
-        .then((r) => r.json())
-        .then((d) => {
-          if (d.sheetConfig) onConfigUpdated(d.sheetConfig);
-        });
+      const nextCfg = updateStaticSheetConfig({
+        spreadsheetUrl: sheetUrl.trim(),
+        sheetName: defaultTab,
+      });
+      onConfigUpdated(nextCfg);
 
       setStatusMessage({
         type: 'success',
@@ -307,19 +320,13 @@ export const GoogleSheetsPanel: React.FC<GoogleSheetsPanelProps> = ({
           );
         }
 
-        const saveRes = await fetch('/api/admin/import-source', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            participants,
-            spreadsheetUrl: sheetUrl.trim(),
-            sheetName: tabToRead,
-            sourceLabel: `Google Sheets · ${spreadsheetTitle || parsedSpreadsheetId.slice(0, 8)} (${tabToRead})`,
-            preserveExistingProgress: preserveExisting,
-          }),
+        const saveData = importParticipantsStatic({
+          participants,
+          spreadsheetUrl: sheetUrl.trim(),
+          sheetName: tabToRead,
+          sourceLabel: `Google Sheets · ${spreadsheetTitle || parsedSpreadsheetId.slice(0, 8)} (${tabToRead})`,
+          preserveExistingProgress: preserveExisting,
         });
-        const saveData = await saveRes.json();
-        if (!saveRes.ok) throw new Error(saveData.error || 'Lỗi lưu dữ liệu nguồn.');
 
         onDataUpdated({
           participants: saveData.participants,
@@ -333,18 +340,12 @@ export const GoogleSheetsPanel: React.FC<GoogleSheetsPanelProps> = ({
           )} người tham gia từ tab "${tabToRead}".`,
         });
       } else {
-        // Path B: Public/view-shared Google Sheet link via server fetch
-        const res = await fetch('/api/admin/load-public-sheet', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            spreadsheetUrl: sheetUrl.trim(),
-            sheetName: selectedTab.trim(),
-            preserveExistingProgress: preserveExisting,
-          }),
+        // Path B: Direct browser fetch of public/view-shared Google Sheet (zero backend server)
+        const data = await loadPublicSheetStatic({
+          spreadsheetUrl: sheetUrl.trim(),
+          sheetName: selectedTab.trim(),
+          preserveExistingProgress: preserveExisting,
         });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Không thể tải bảng tính công khai.');
 
         onDataUpdated({
           participants: data.participants,
@@ -355,7 +356,7 @@ export const GoogleSheetsPanel: React.FC<GoogleSheetsPanelProps> = ({
           type: 'success',
           text: `Đã tải ${data.importedCount.toLocaleString(
             'vi-VN'
-          )} người tham gia từ liên kết Google Sheet.`,
+          )} người tham gia trực tiếp từ liên kết Google Sheet.`,
         });
       }
     } catch (err) {
@@ -397,9 +398,7 @@ export const GoogleSheetsPanel: React.FC<GoogleSheetsPanelProps> = ({
         setSelectedTab(tabToUse);
       }
 
-      const payloadRes = await fetch('/api/admin/sync-payload');
-      const payloadData = await payloadRes.json();
-      setPendingSyncParticipants(payloadData.participants || []);
+      setPendingSyncParticipants(getFullParticipantsForAdminSync());
       setShowWriteConfirmModal(true);
     } catch (err) {
       setStatusMessage({
@@ -426,17 +425,12 @@ export const GoogleSheetsPanel: React.FC<GoogleSheetsPanelProps> = ({
       );
 
       const now = new Date().toISOString();
-      const cfgRes = await fetch('/api/admin/config', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          spreadsheetUrl: sheetUrl.trim(),
-          sheetName: selectedTab,
-          lastSyncedAt: now,
-        }),
+      const nextCfg = updateStaticSheetConfig({
+        spreadsheetUrl: sheetUrl.trim(),
+        sheetName: selectedTab,
+        lastSyncedAt: now,
       });
-      const cfgData = await cfgRes.json();
-      if (cfgData.sheetConfig) onConfigUpdated(cfgData.sheetConfig);
+      onConfigUpdated(nextCfg);
 
       setStatusMessage({
         type: 'success',
@@ -459,21 +453,25 @@ export const GoogleSheetsPanel: React.FC<GoogleSheetsPanelProps> = ({
     setStatusMessage(null);
     setBusyAction('save-script');
     try {
-      const res = await fetch('/api/admin/config', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          spreadsheetUrl: sheetUrl.trim(),
-          sheetName: selectedTab.trim(),
-          appsScriptUrl: appsScriptUrl.trim(),
-        }),
+      const nextCfg = updateStaticSheetConfig({
+        spreadsheetUrl: sheetUrl.trim(),
+        sheetName: selectedTab.trim(),
+        appsScriptUrl: appsScriptUrl.trim(),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Không thể lưu cấu hình.');
-      onConfigUpdated(data.sheetConfig);
+      onConfigUpdated(nextCfg);
+
+      if (appsScriptUrl.trim()) {
+        const refreshed = await syncStaticSurveyData();
+        onDataUpdated({
+          participants: refreshed.participants,
+          analytics: refreshed.analytics,
+          sheetConfig: refreshed.sheetConfig,
+        });
+      }
+
       setStatusMessage({
         type: 'success',
-        text: 'Đã lưu cấu hình đồng bộ tự động Apps Script.',
+        text: 'Đã lưu cấu hình đồng bộ trực tiếp Apps Script trên trình duyệt.',
       });
     } catch (err) {
       setStatusMessage({
@@ -492,17 +490,11 @@ export const GoogleSheetsPanel: React.FC<GoogleSheetsPanelProps> = ({
     setBusyAction('csv');
     try {
       const csvText = await file.text();
-      const res = await fetch('/api/admin/import-source', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          csvText,
-          sourceLabel: `Tệp CSV tải lên (${file.name})`,
-          preserveExistingProgress: preserveExisting,
-        }),
+      const data = importParticipantsStatic({
+        csvText,
+        sourceLabel: `Tệp CSV tải lên (${file.name})`,
+        preserveExistingProgress: preserveExisting,
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Không thể nhập tệp CSV.');
 
       onDataUpdated({
         participants: data.participants,
@@ -1003,13 +995,14 @@ export const GoogleSheetsPanel: React.FC<GoogleSheetsPanelProps> = ({
               />
             </label>
 
-            <a
-              href="/api/admin/export-csv"
-              className="px-4 py-2.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg flex items-center gap-1.5"
+            <button
+              type="button"
+              onClick={() => downloadResultsCsvClient()}
+              className="px-4 py-2.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg flex items-center gap-1.5 cursor-pointer"
             >
               <Download aria-hidden="true" className="w-3.5 h-3.5" />
               <span>Tải xuống CSV kết quả</span>
-            </a>
+            </button>
           </div>
         </section>
       </div>

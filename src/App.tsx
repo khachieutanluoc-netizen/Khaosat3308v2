@@ -6,6 +6,12 @@ import { ExamWorkspace } from './components/ExamWorkspace';
 import { ResultReviewView } from './components/ResultReviewView';
 import { DashboardView } from './components/DashboardView';
 import { GoogleSheetsPanel } from './components/GoogleSheetsPanel';
+import { createDefaultSheetConfig, STATIC_DEFAULTS } from './config/staticConfig';
+import {
+  reloadFromLocalStorageIfChanged,
+  submitExamStatic,
+  syncStaticSurveyData,
+} from './services/staticDataService';
 import { generateShuffledExam } from './utils/quizEngine';
 import { getAccessToken, googleSignIn, initAuth, logout } from './services/googleAuth';
 import type {
@@ -28,14 +34,7 @@ export default function App() {
 
   const [participants, setParticipants] = useState<PublicParticipantSummary[]>([]);
   const [analytics, setAnalytics] = useState<DashboardAnalytics | null>(null);
-  const [sheetConfig, setSheetConfig] = useState<SheetConfig>({
-    spreadsheetUrl: '',
-    spreadsheetId: '',
-    sheetName: '',
-    appsScriptUrl: '',
-    lastSyncedAt: null,
-    sourceLabel: 'Google Sheet "Khảo sát" (Tab HocSinh)',
-  });
+  const [sheetConfig, setSheetConfig] = useState<SheetConfig>(() => createDefaultSheetConfig());
 
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -64,61 +63,70 @@ export default function App() {
     }
 
     try {
-      const res = await fetch('/api/bootstrap', { cache: 'no-store' });
-      if (!res.ok) throw new Error('Không thể tải dữ liệu từ máy chủ.');
-      const data = await res.json();
-      setParticipants(data.participants || []);
-      setAnalytics(data.analytics || null);
-      if (data.sheetConfig) setSheetConfig(data.sheetConfig);
+      const data = await syncStaticSurveyData();
+      if (!isSilent || data.changed) {
+        setParticipants(data.participants);
+        setAnalytics(data.analytics);
+      }
+      setSheetConfig(data.sheetConfig);
     } catch (err) {
       if (!isSilent) {
-        setLoadError(err instanceof Error ? err.message : 'Lỗi kết nối máy chủ.');
+        setLoadError(err instanceof Error ? err.message : 'Không thể tải dữ liệu Google Sheet.');
       }
     } finally {
       if (!isSilent) setIsLoading(false);
     }
   }, []);
 
-  // Initial automatic load from Drive-synced server
+  // Initial automatic load directly from Google Sheet / Apps Script (zero backend server)
   useEffect(() => {
     loadBootstrap(false);
   }, [loadBootstrap]);
 
-  // Real-time automatic sync via Server-Sent Events + visibility + fallback poll (zero user clicks)
+  // Automatic silent background sync: periodic direct Google Sheet/Apps Script polling + tab focus + cross-tab storage
   useEffect(() => {
-    let eventSource: EventSource | null = null;
-    if (typeof EventSource !== 'undefined') {
-      eventSource = new EventSource('/api/events');
-      eventSource.addEventListener('sync', () => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
         if (modeRef.current === 'exam') {
           pendingRealtimeRefreshRef.current = true;
           return;
         }
         loadBootstrap(true);
-      });
-    }
-
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible' && modeRef.current !== 'exam') {
-        loadBootstrap(true);
       }
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
-    const fallbackInterval = window.setInterval(() => {
-      if (document.visibilityState === 'visible' && modeRef.current !== 'exam') {
-        loadBootstrap(true);
+    const handleStorageChange = () => {
+      if (modeRef.current === 'exam') {
+        pendingRealtimeRefreshRef.current = true;
+        return;
       }
-    }, 30_000);
+      const updated = reloadFromLocalStorageIfChanged();
+      if (updated) {
+        setParticipants(updated.participants);
+        setAnalytics(updated.analytics);
+        setSheetConfig(updated.sheetConfig);
+      }
+    };
+    window.addEventListener('storage', handleStorageChange);
+
+    const pollInterval = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      if (modeRef.current === 'exam') {
+        pendingRealtimeRefreshRef.current = true;
+        return;
+      }
+      loadBootstrap(true);
+    }, STATIC_DEFAULTS.backgroundPollMs);
 
     return () => {
-      eventSource?.close();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.clearInterval(fallbackInterval);
+      window.removeEventListener('storage', handleStorageChange);
+      window.clearInterval(pollInterval);
     };
   }, [loadBootstrap]);
 
-  // Flush any queued real-time update immediately when exiting exam mode
+  // Flush any queued sync update immediately when exiting exam mode
   useEffect(() => {
     if (mode !== 'exam' && pendingRealtimeRefreshRef.current) {
       pendingRealtimeRefreshRef.current = false;
@@ -182,32 +190,22 @@ export default function App() {
     if (!activeParticipant) return;
     setIsSubmittingExam(true);
     try {
-      const res = await fetch('/api/submissions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          participantId: activeParticipant.id,
-          questions: activeQuestions,
-          answers: payload.answers,
-          durationSeconds: payload.durationSeconds,
-          violationCount: payload.violationCount,
-          autoSubmittedReason: payload.autoSubmittedReason,
-        }),
+      const data = await submitExamStatic({
+        participantId: activeParticipant.id,
+        questions: activeQuestions,
+        answers: payload.answers,
+        durationSeconds: payload.durationSeconds,
+        violationCount: payload.violationCount,
+        autoSubmittedReason: payload.autoSubmittedReason,
       });
 
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Không thể chấm và lưu kết quả khảo sát.');
-      }
-
       setLatestResult(data.result);
-      setLastSyncedAppsScript(Boolean(data.syncedToAppsScript));
-      if (data.analytics) setAnalytics(data.analytics);
-      if (data.participantSummary) {
-        const updated: PublicParticipantSummary = data.participantSummary;
-        setActiveParticipant(updated);
-        setParticipants((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
-      }
+      setLastSyncedAppsScript(data.syncedToAppsScript);
+      setAnalytics(data.analytics);
+      setActiveParticipant(data.participantSummary);
+      setParticipants((prev) =>
+        prev.map((p) => (p.id === data.participantSummary.id ? data.participantSummary : p))
+      );
       setMode('result');
       window.scrollTo({ top: 0, behavior: 'smooth' });
     } catch (err) {
