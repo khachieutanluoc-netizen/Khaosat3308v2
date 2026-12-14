@@ -6,7 +6,9 @@ import { STAFF_QUESTIONS, STUDENT_QUESTIONS } from '../data/questionBank';
 import {
   formatScoreDisplay,
   formatVietnamDateTime,
+  parseNumericScore,
   parseParticipantsCsv,
+  parseVietnamDateTimeToMs,
   serializeParticipantsToCsv,
 } from './csvParser';
 import { generateShuffledExam, gradeExamAndComputeUpdate, formatCountdown } from './quizEngine';
@@ -20,6 +22,7 @@ import {
   DEFAULT_LIVE_SHEET,
   buildPublicCsvExportUrl,
   buildPublicGvizJsonUrl,
+  extractAppsScriptUrlFromMatrix,
   extractSpreadsheetGid,
   extractSpreadsheetId,
   buildScoreAndAttemptsRangeValues,
@@ -27,8 +30,13 @@ import {
   mergeParticipantsProgress,
   parseAppsScriptRosterResponse,
   parseGvizJsonToParticipants,
+  validateAppsScriptWebAppUrl,
 } from './googleSheets';
 import { resolveStaticAssetUrl } from '../config/staticConfig';
+import {
+  applyPendingOverlaysToDriveData,
+  detectUnsyncedLocalParticipants,
+} from '../services/staticDataService';
 
 test('Question bank matches official PDF Section IV answer key (20 staff + 20 student)', () => {
   assert.equal(STAFF_QUESTIONS.length, 20);
@@ -268,8 +276,8 @@ test('Google Sheets URL parser and F:H sync range builder write max score + late
   const { values, updatedCount } = buildScoreAndAttemptsRangeValues(rows, map);
   assert.equal(updatedCount, 2);
   assert.deepEqual(values[0], ['Điểm đánh giá', 'Thời gian khảo sát', 'Số lần khảo sát']);
-  assert.deepEqual(values[1], ['20/20 (10đ)', '30/11/2026 11:05:06', '2']);
-  assert.deepEqual(values[2], ['19/20 (9.5đ)', '30/11/2026 12:10:20', '3']);
+  assert.deepEqual(values[1], ['20/20 (10đ)', '30/11/2026 11:05:06', 2]);
+  assert.deepEqual(values[2], ['19/20 (9.5đ)', '30/11/2026 12:10:20', 3]);
 
   // Single-row direct upsert plan targets exact spreadsheet row & preserves higher existing score
   const singlePlan = buildSingleRowUpsertPlan(rows, parsed[0]);
@@ -358,4 +366,133 @@ test('Static GitHub Pages helpers parse GViz JSON, Apps Script doGet rows, merge
     '/Khaosat3308v2/assets/aistudio/Kh_o_s_t_6f80aa75'
   );
 });
+
+test('Vietnam DD/MM/YYYY timestamp comparison, cache-busting, and authoritative Drive reconciliation work accurately', () => {
+  // 02/12/2026 07:06:55 VN (UTC+7) === 2026-12-02T00:06:55.000Z (NOT Feb 12!)
+  const dec2Ms = parseVietnamDateTimeToMs('02/12/2026 07:06:55');
+  assert.equal(dec2Ms, Date.parse('2026-12-02T00:06:55.000Z'));
+
+  // Day > 12 (14/12/2026 18:45:00) must parse cleanly and beat older ISO timestamp
+  const dec14Ms = parseVietnamDateTimeToMs('14/12/2026 18:45:00');
+  assert.equal(dec14Ms, Date.parse('2026-12-14T11:45:00.000Z'));
+  assert.ok(dec14Ms > dec2Ms);
+
+  // Cache-bust param appended cleanly to public sheet export URL
+  const bustedUrl = buildPublicCsvExportUrl(DEFAULT_LIVE_SHEET.spreadsheetUrl, 1799999999);
+  assert.ok(bustedUrl.includes('&_t=1799999999'));
+
+  // Merge picks newer DD/MM/YYYY timestamp over older ISO timestamp
+  const baseRows = parseParticipantsCsv(
+    [
+      'Đối tượng Khảo sát,Tên lớp/Tổ CM,Họ và tên,Ngày sinh,Giới tính,Điểm đánh giá,Thời gian khảo sát,Số lần khảo sát',
+      'Học sinh,10A1,Nguyễn Gia Bảo,25/06/2011,Nam,,,',
+    ].join('\n')
+  );
+  const olderIso = [{ ...baseRows[0], bestScore: 16, bestScore10: 8, attempts: 1, lastSubmittedAt: '2026-12-02T00:06:55.000Z' }];
+  const newerVn = [{ ...baseRows[0], bestScore: 14, bestScore10: 7, attempts: 2, lastSubmittedAt: '14/12/2026 18:45:00' }];
+  const merged = mergeParticipantsProgress(olderIso, newerVn, true);
+  assert.equal(merged[0].bestScore, 16); // Keeps highest score
+  assert.equal(merged[0].attempts, 2); // Keeps max attempts
+  assert.equal(merged[0].lastSubmittedAt, '14/12/2026 18:45:00'); // Picks newer DD/MM/YYYY timestamp!
+
+  // Authoritative Drive reconciliation:
+  // 1) When no pending writes & grace window expired, cleared Drive row stays cleared
+  const now = 1_700_000_000_000;
+  const expiredRecent = [{ participant: olderIso[0], confirmedAt: now - 60_000 }];
+  const afterReset = applyPendingOverlaysToDriveData(baseRows, [], expiredRecent, now);
+  assert.equal(afterReset[0].bestScore, null);
+  assert.equal(afterReset[0].attempts, 0);
+
+  // 2) Within 25s grace window after confirmed Apps Script write, score is protected from CSV CDN lag
+  const freshRecent = [{ participant: olderIso[0], confirmedAt: now - 5_000 }];
+  const duringGrace = applyPendingOverlaysToDriveData(baseRows, [], freshRecent, now);
+  assert.equal(duringGrace[0].bestScore, 16);
+  assert.equal(duringGrace[0].attempts, 1);
+
+  // 3) Unflushed pending writes remain overlaid on top of Drive rows until delivered
+  const pending = [{ submissionId: 'sub-1', participant: olderIso[0], queuedAt: now - 120_000 }];
+  const withPending = applyPendingOverlaysToDriveData(baseRows, pending, [], now);
+  assert.equal(withPending[0].bestScore, 16);
+  assert.equal(withPending[0].attempts, 1);
+});
+
+test('Result preservation rescues unsynced local scores, handles varied score formats, and rejects /dev Apps Script URLs', () => {
+  // Varied score formats in Google Sheets column F
+  assert.deepEqual(parseNumericScore('17/20 (8.5đ)'), { score20: 17, score10: 8.5 });
+  assert.deepEqual(parseNumericScore('8,5/10'), { score20: 17, score10: 8.5 });
+  assert.deepEqual(parseNumericScore('9,5 điểm'), { score20: 19, score10: 9.5 });
+  assert.deepEqual(parseNumericScore('10đ'), { score20: 20, score10: 10 });
+
+  // Blank G/H headers and score with attempts=0 must still count as completed (attempts=1)
+  const missingHeadersCsv = [
+    'Đối tượng Khảo sát,Tên lớp/Tổ CM,Họ và tên,Ngày sinh,Giới tính,Điểm đánh giá,,',
+    'Học sinh,10A1,Nguyễn Văn X,01/01/2011,Nam,18/20 (9đ),14/12/2026 10:00:00,0',
+    'Học sinh,10A1,Trần Thị Y,02/02/2011,Nữ,8.5/10,14/12/2026 11:00:00,2',
+  ].join('\n');
+  const parsedRows = parseParticipantsCsv(missingHeadersCsv);
+  assert.equal(parsedRows[0].bestScore, 18);
+  assert.equal(parsedRows[0].attempts, 1);
+  assert.equal(parsedRows[0].lastSubmittedAt, '14/12/2026 10:00:00');
+  assert.equal(parsedRows[1].bestScore, 17);
+  assert.equal(parsedRows[1].attempts, 2);
+
+  const stats = computeDashboardAnalytics(parsedRows);
+  assert.equal(stats.completedCount, 2);
+  assert.equal(stats.pendingCount, 0);
+  assert.equal(stats.totalAttempts, 3);
+
+  // Legacy result preservation: rescues local scores ahead of Drive without losing anything
+  const driveRows = parseParticipantsCsv(
+    [
+      'Đối tượng Khảo sát,Tên lớp/Tổ CM,Họ và tên,Ngày sinh,Giới tính,Điểm đánh giá,Thời gian khảo sát,Số lần khảo sát',
+      'Học sinh,10A1,Nguyễn Văn X,01/01/2011,Nam,,,',
+      'Học sinh,10A1,Trần Thị Y,02/02/2011,Nữ,20/20 (10đ),14/12/2026 11:00:00,2',
+    ].join('\n')
+  );
+  const localCache = [
+    { ...driveRows[0], bestScore: 16, bestScore10: 8, attempts: 1, lastSubmittedAt: '14/12/2026 12:00:00' },
+    { ...driveRows[1], bestScore: 20, bestScore10: 10, attempts: 2, lastSubmittedAt: '14/12/2026 11:00:00' },
+  ];
+  const rescued = detectUnsyncedLocalParticipants(localCache, driveRows);
+  assert.equal(rescued.length, 1);
+  assert.equal(rescued[0].fullName, 'Nguyễn Văn X');
+  assert.equal(rescued[0].bestScore, 16);
+
+  // Apps Script Web App URL validation
+  assert.equal(validateAppsScriptWebAppUrl('').valid, false);
+  assert.equal(
+    validateAppsScriptWebAppUrl('https://script.google.com/macros/s/AKfycb123/dev').valid,
+    false
+  );
+  assert.equal(
+    validateAppsScriptWebAppUrl('https://script.google.com/macros/s/AKfycb123/exec').valid,
+    true
+  );
+
+  // Automatic zero-GitHub-config discovery from cell I1 of Google Sheet matrix
+  const sheetMatrixWithI1 = [
+    [
+      'Đối tượng Khảo sát', 'Tên lớp/Tổ CM', 'Họ và tên', 'Ngày sinh', 'Giới tính',
+      'Điểm đánh giá', 'Thời gian khảo sát', 'Số lần khảo sát',
+      'https://script.google.com/macros/s/AKfycb_test_12345/exec',
+    ],
+    ['Học sinh', '10A1', 'Nguyễn Gia Bảo', '25/06/2011', 'Nam', '', '', '', ''],
+  ];
+  assert.equal(
+    extractAppsScriptUrlFromMatrix(sheetMatrixWithI1),
+    'https://script.google.com/macros/s/AKfycb_test_12345/exec'
+  );
+  // Ignores /dev URLs in cell I1
+  const sheetMatrixWithDev = [
+    [
+      'Đối tượng Khảo sát', 'Tên lớp/Tổ CM', 'Họ và tên', 'Ngày sinh', 'Giới tính',
+      'Điểm đánh giá', 'Thời gian khảo sát', 'Số lần khảo sát',
+      'https://script.google.com/macros/s/AKfycb_test_12345/dev',
+    ],
+  ];
+  assert.equal(extractAppsScriptUrlFromMatrix(sheetMatrixWithDev), null);
+});
+
+
+
 

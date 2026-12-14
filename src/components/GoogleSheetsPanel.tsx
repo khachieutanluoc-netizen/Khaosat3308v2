@@ -21,15 +21,22 @@ import {
   fetchSpreadsheetMetadata,
   listDriveSpreadsheets,
   readParticipantsFromGoogleSheet,
+  registerAppsScriptUrlInSheet,
   syncResultsToGoogleSheet,
+  testAppsScriptConnection,
   type DriveSpreadsheetFile,
   type SheetTabInfo,
 } from '../utils/googleSheets';
 import {
+  downloadLocalBackupJson,
   downloadResultsCsvClient,
+  flushPendingWriteQueue,
   getFullParticipantsForAdminSync,
+  getPreservationStats,
+  importAndMergeBackupJson,
   importParticipantsStatic,
   loadPublicSheetStatic,
+  markAllLocalPendingSynced,
   syncStaticSurveyData,
   updateStaticSheetConfig,
 } from '../services/staticDataService';
@@ -52,61 +59,193 @@ interface GoogleSheetsPanelProps {
   onClose?: () => void;
 }
 
-const APPS_SCRIPT_TEMPLATE = `function getTargetSheet_() {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
-  return ss.getSheetByName("HocSinh") || ss.getSheets()[0];
+const APPS_SCRIPT_TEMPLATE = `var SPREADSHEET_ID = "1HW-gU6ijSFXpruQFSp1FkpgeAhF6ErLkgShqrXWSuew";
+var TARGET_SHEET_NAME = "HocSinh";
+
+function jsonResponse_(obj) {
+  return ContentService
+    .createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function getTargetSheet_() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.openById(SPREADSHEET_ID);
+  return ss.getSheetByName(TARGET_SHEET_NAME) || ss.getSheets()[0];
+}
+
+function normText_(s) {
+  var str = String(s || "");
+  if (typeof str.normalize === "function") str = str.normalize("NFC");
+  return str.trim().replace(/\\s+/g, " ").toLowerCase();
+}
+
+function normDob_(s) {
+  var raw = String(s || "").trim().replace(/-/g, "/");
+  if (!raw) return "";
+  var ymd = raw.match(/^(\\d{4})\\/(\\d{1,2})\\/(\\d{1,2})$/);
+  if (ymd) return Number(ymd[3]) + "/" + Number(ymd[2]) + "/" + ymd[1];
+  var dmy = raw.match(/^(\\d{1,2})\\/(\\d{1,2})\\/(\\d{4})$/);
+  if (dmy) return Number(dmy[1]) + "/" + Number(dmy[2]) + "/" + dmy[3];
+  return raw;
 }
 
 function parseScore20_(raw) {
-  var str = String(raw || "").trim().replace(",", ".");
+  var str = String(raw || "").trim().replace(/,/g, ".");
   if (!str) return -1;
-  var frac = str.match(/^(\\d+(?:\\.\\d+)?)\\s*\\/\\s*20/);
-  if (frac) return Math.round(Number(frac[1]));
-  var num = Number(str);
+  var f20 = str.match(/^(\\d+(?:\\.\\d+)?)\\s*\\/\\s*20/);
+  if (f20) return Math.round(Number(f20[1]));
+  var f10 = str.match(/^(\\d+(?:\\.\\d+)?)\\s*\\/\\s*10/);
+  if (f10) return Math.round((Number(f10[1]) / 10) * 20);
+  var num = Number(str.replace(/[^0-9.]/g, ""));
   if (!isFinite(num) || num < 0) return -1;
   return num <= 10 ? Math.round((num / 10) * 20) : Math.round(num);
 }
 
-// Đọc trực tiếp danh sách nguồn + kết quả (hỗ trợ cả file Google Sheet riêng tư)
-function doGet() {
-  var sheet = getTargetSheet_();
-  var rows = sheet.getDataRange().getDisplayValues();
-  return ContentService
-    .createTextOutput(JSON.stringify({ ok: true, sheetName: sheet.getName(), rows: rows }))
-    .setMimeType(ContentService.MimeType.JSON);
+function parseVnDateMs_(raw) {
+  var str = String(raw || "").trim();
+  if (!str) return NaN;
+  var m = str.match(/^(\\d{1,2})[\\/-](\\d{1,2})[\\/-](\\d{4})(?:\\s+(\\d{1,2}):(\\d{2})(?::(\\d{2}))?)?$/);
+  if (m) {
+    return Date.UTC(Number(m[3]), Number(m[2]) - 1, Number(m[1]), (Number(m[4]) || 0) - 7, Number(m[5]) || 0, Number(m[6]) || 0);
+  }
+  return Date.parse(str);
 }
 
-// Ghi trực tiếp điểm cao nhất (cột F), thời gian mới nhất (cột G), số lần (cột H)
-function doPost(e) {
-  var lock = LockService.getScriptLock();
-  lock.waitLock(30000);
+// Đọc tức thì toàn bộ danh sách + kết quả (0ms trễ cache, hỗ trợ cả file riêng tư)
+function doGet() {
   try {
-    var data = JSON.parse(e.postData.contents);
     var sheet = getTargetSheet_();
     var rows = sheet.getDataRange().getDisplayValues();
+    return jsonResponse_({
+      ok: true,
+      sheetName: sheet.getName(),
+      rowCount: Math.max(0, rows.length - 1),
+      rows: rows
+    });
+  } catch (err) {
+    return jsonResponse_({ ok: false, error: String(err) });
+  }
+}
+
+function upsertItemInSheet_(sheet, rows, data, cache) {
+  var targetUnit = normText_(data.unit);
+  var targetName = normText_(data.fullName);
+  var targetDob  = normDob_(data.dob);
+
+  var matchedIdx = -1;
+  var fallbackMatches = [];
+  for (var i = 1; i < rows.length; i++) {
+    if (normText_(rows[i][1]) === targetUnit && normText_(rows[i][2]) === targetName) {
+      fallbackMatches.push(i);
+      var rowDob = normDob_(rows[i][3]);
+      if (!targetDob || !rowDob || rowDob === targetDob) {
+        matchedIdx = i;
+        break;
+      }
+    }
+  }
+  if (matchedIdx === -1 && fallbackMatches.length === 1) {
+    matchedIdx = fallbackMatches[0];
+  }
+  if (matchedIdx === -1) {
+    return { ok: false, submissionId: data.submissionId || "", reason: "not_found" };
+  }
+
+  var rowNum = matchedIdx + 1;
+  var subId = String(data.submissionId || "").trim();
+  var cacheKey = subId ? "sub_" + Utilities.base64EncodeWebSafe(subId).slice(0, 120) : "";
+  var seenInCache = cacheKey && cache.get(cacheKey) === "1";
+
+  var existingScore20 = parseScore20_(rows[matchedIdx][5]);
+  var incomingScore20 = Number(data.bestScore);
+  var finalScoreDisplay = String(rows[matchedIdx][5] || "");
+  if (!isFinite(existingScore20) || existingScore20 < 0 || incomingScore20 > existingScore20 || (incomingScore20 === existingScore20 && finalScoreDisplay.indexOf("(") === -1)) {
+    finalScoreDisplay = String(data.bestScoreDisplay || "");
+    sheet.getRange(rowNum, 6).setNumberFormat("@").setValue(finalScoreDisplay);
+    rows[matchedIdx][5] = finalScoreDisplay;
+  }
+
+  var incomingTime = String(data.latestSubmittedAtDisplay || data.submittedAt || "").trim();
+  var existingTime = String(rows[matchedIdx][6] || "").trim();
+  var isDuplicateRetry = seenInCache || (existingTime && incomingTime && existingTime === incomingTime);
+
+  var finalTime = existingTime;
+  var inMs = parseVnDateMs_(incomingTime);
+  var exMs = parseVnDateMs_(existingTime);
+  if (!existingTime || (isFinite(inMs) && (!isFinite(exMs) || inMs >= exMs))) {
+    finalTime = incomingTime;
+    sheet.getRange(rowNum, 7).setNumberFormat("@").setValue(finalTime);
+    rows[matchedIdx][6] = finalTime;
+  }
+
+  var existingAttempts = parseInt(rows[matchedIdx][7], 10) || 0;
+  var incomingAttempts = Number(data.attempts) || 1;
+  var nextAttempts = isDuplicateRetry
+    ? Math.max(existingAttempts, incomingAttempts)
+    : Math.max(existingAttempts + 1, incomingAttempts);
+  sheet.getRange(rowNum, 8).setValue(nextAttempts);
+  rows[matchedIdx][7] = String(nextAttempts);
+
+  if (cacheKey) cache.put(cacheKey, "1", 21600);
+
+  return {
+    ok: true,
+    submissionId: subId,
+    row: rowNum,
+    bestScoreDisplay: finalScoreDisplay,
+    timestampDisplay: finalTime,
+    attempts: nextAttempts
+  };
+}
+
+// Ghi tức thì 1 kết quả (upsertResult) hoặc nhiều kết quả cùng lúc (batchUpsertResults)
+function doPost(e) {
+  var lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(30000);
+    var rawBody = (e && e.postData && e.postData.contents) || (e && e.parameter && e.parameter.payload) || "";
+    if (!rawBody) {
+      return jsonResponse_({ ok: false, error: "Thiếu dữ liệu gửi lên (empty body)." });
+    }
+    var payload = JSON.parse(rawBody);
+    var sheet = getTargetSheet_();
+    var rows = sheet.getDataRange().getDisplayValues();
+    if (!rows.length) {
+      return jsonResponse_({ ok: false, error: "Trang tính đang trống." });
+    }
     if (!rows[0][5]) sheet.getRange(1, 6).setValue("Điểm đánh giá");
     if (!rows[0][6]) sheet.getRange(1, 7).setValue("Thời gian khảo sát");
     if (!rows[0][7]) sheet.getRange(1, 8).setValue("Số lần khảo sát");
-    for (var i = 1; i < rows.length; i++) {
-      var rowUnit = String(rows[i][1] || "").trim();
-      var rowName = String(rows[i][2] || "").trim();
-      var rowDob  = String(rows[i][3] || "").trim();
-      if (rowUnit === data.unit && rowName === data.fullName && (!data.dob || !rowDob || rowDob === data.dob)) {
-        var existingScore20 = parseScore20_(rows[i][5]);
-        var incomingScore20 = Number(data.bestScore);
-        if (!isFinite(existingScore20) || existingScore20 < 0 || incomingScore20 >= existingScore20) {
-          sheet.getRange(i + 1, 6).setValue(data.bestScoreDisplay);
-        }
-        sheet.getRange(i + 1, 7).setValue(data.latestSubmittedAtDisplay || data.submittedAt || "");
-        var existingAttempts = parseInt(rows[i][7], 10) || 0;
-        sheet.getRange(i + 1, 8).setValue(Math.max(existingAttempts + 1, Number(data.attempts) || 1));
-        SpreadsheetApp.flush();
-        return ContentService.createTextOutput(JSON.stringify({ ok: true, row: i + 1 })).setMimeType(ContentService.MimeType.JSON);
+
+    // Tự động đăng ký link Web App (/exec) vào ô I1 để mọi thiết bị truy cập link GitHub Pages cũ tự nhận diện không cần cài GitHub Actions
+    if (payload.action === "registerScriptUrl") {
+      var scriptUrl = String(payload.appsScriptUrl || "").trim();
+      if (!/^https:\\/\\/script\\.google\\.com\\/.*\\/exec/.test(scriptUrl)) {
+        return jsonResponse_({ ok: false, error: "Link Web App không hợp lệ (cần đuôi /exec)." });
       }
+      sheet.getRange(1, 9).setNumberFormat("@").setValue(scriptUrl);
+      SpreadsheetApp.flush();
+      return jsonResponse_({ ok: true, registeredCell: "I1", appsScriptUrl: scriptUrl });
     }
-    return ContentService.createTextOutput(JSON.stringify({ ok: false, reason: "not_found" })).setMimeType(ContentService.MimeType.JSON);
+
+    var cache = CacheService.getScriptCache();
+
+    if (payload.action === "batchUpsertResults" && Array.isArray(payload.items)) {
+      var results = [];
+      for (var k = 0; k < payload.items.length; k++) {
+        results.push(upsertItemInSheet_(sheet, rows, payload.items[k], cache));
+      }
+      SpreadsheetApp.flush();
+      return jsonResponse_({ ok: true, count: results.length, results: results });
+    }
+
+    var singleRes = upsertItemInSheet_(sheet, rows, payload, cache);
+    SpreadsheetApp.flush();
+    return jsonResponse_(singleRes);
+  } catch (err) {
+    return jsonResponse_({ ok: false, error: String(err) });
   } finally {
-    lock.releaseLock();
+    try { lock.releaseLock(); } catch (_) {}
   }
 }`;
 
@@ -143,6 +282,7 @@ export const GoogleSheetsPanel: React.FC<GoogleSheetsPanelProps> = ({
   const [pendingSyncParticipants, setPendingSyncParticipants] = useState<Participant[]>([]);
   const [showAppsScriptCode, setShowAppsScriptCode] = useState(false);
   const [copiedScript, setCopiedScript] = useState(false);
+  const [copiedShareLink, setCopiedShareLink] = useState(false);
 
   useEffect(() => {
     if (sheetConfig.spreadsheetUrl) setSheetUrl(sheetConfig.spreadsheetUrl);
@@ -424,6 +564,7 @@ export const GoogleSheetsPanel: React.FC<GoogleSheetsPanelProps> = ({
         accessToken
       );
 
+      markAllLocalPendingSynced();
       const now = new Date().toISOString();
       const nextCfg = updateStaticSheetConfig({
         spreadsheetUrl: sheetUrl.trim(),
@@ -461,18 +602,43 @@ export const GoogleSheetsPanel: React.FC<GoogleSheetsPanelProps> = ({
       onConfigUpdated(nextCfg);
 
       if (appsScriptUrl.trim()) {
+        const trimmedUrl = appsScriptUrl.trim();
+        const [testRes, regRes] = await Promise.all([
+          testAppsScriptConnection(trimmedUrl),
+          registerAppsScriptUrlInSheet(trimmedUrl),
+        ]);
         const refreshed = await syncStaticSurveyData();
         onDataUpdated({
           participants: refreshed.participants,
           analytics: refreshed.analytics,
           sheetConfig: refreshed.sheetConfig,
         });
+        if (testRes.ok && regRes.ok) {
+          setStatusMessage({
+            type: 'success',
+            text: `Đã kích hoạt đồng bộ tự động cho toàn trường (đọc được ${testRes.rowCount.toLocaleString(
+              'vi-VN'
+            )} dòng từ tab "${testRes.sheetName || 'HocSinh'}" và tự ghi link vào ô I1 trên Google Sheet). Toàn bộ người dùng mở link công khai cũ sẽ tự động ghi điểm mà không cần chỉnh GitHub Actions!`,
+          });
+        } else if (testRes.ok) {
+          setStatusMessage({
+            type: 'success',
+            text: `Đã kết nối thành công Apps Script (${testRes.rowCount.toLocaleString(
+              'vi-VN'
+            )} dòng). Để mọi thiết bị tự nhận diện không cần chỉnh GitHub, hãy dán link /exec này vào ô I1 trên Google Sheet (hoặc cập nhật lại mã Apps Script mới nhất).`,
+          });
+        } else {
+          setStatusMessage({
+            type: 'error',
+            text: `Đã lưu link nhưng chưa kết nối được Apps Script: ${testRes.error || 'Kiểm tra lại quyền Anyone và đuôi /exec.'}`,
+          });
+        }
+      } else {
+        setStatusMessage({
+          type: 'success',
+          text: 'Đã cập nhật cấu hình Apps Script.',
+        });
       }
-
-      setStatusMessage({
-        type: 'success',
-        text: 'Đã lưu cấu hình đồng bộ trực tiếp Apps Script trên trình duyệt.',
-      });
     } catch (err) {
       setStatusMessage({
         type: 'error',
@@ -480,6 +646,100 @@ export const GoogleSheetsPanel: React.FC<GoogleSheetsPanelProps> = ({
       });
     } finally {
       setBusyAction(null);
+    }
+  };
+
+  const handleTestAppsScript = async () => {
+    setStatusMessage(null);
+    setBusyAction('test-script');
+    try {
+      const res = await testAppsScriptConnection(appsScriptUrl);
+      if (res.ok) {
+        setStatusMessage({
+          type: 'success',
+          text: `Kết nối Apps Script hoạt động tốt! Đọc tức thì ${res.rowCount.toLocaleString(
+            'vi-VN'
+          )} bản ghi từ tab "${res.sheetName || 'HocSinh'}".`,
+        });
+      } else {
+        setStatusMessage({
+          type: 'error',
+          text: res.error || 'Không thể kết nối tới Apps Script Web App.',
+        });
+      }
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleCopyShareableLink = () => {
+    const trimmed = appsScriptUrl.trim();
+    if (!trimmed || typeof window === 'undefined') return;
+    const url = new URL(window.location.href);
+    url.searchParams.delete('admin');
+    url.searchParams.set('script', trimmed);
+    navigator.clipboard?.writeText(url.toString()).catch(() => {});
+    setCopiedShareLink(true);
+    setTimeout(() => setCopiedShareLink(false), 2500);
+  };
+
+  const handleFlushPendingQueue = async () => {
+    setStatusMessage(null);
+    setBusyAction('flush-pending');
+    try {
+      const flushed = await flushPendingWriteQueue();
+      const refreshed = await syncStaticSurveyData();
+      onDataUpdated({
+        participants: refreshed.participants,
+        analytics: refreshed.analytics,
+        sheetConfig: refreshed.sheetConfig,
+      });
+      setStatusMessage({
+        type: flushed > 0 ? 'success' : 'error',
+        text:
+          flushed > 0
+            ? `Đã đẩy thành công ${flushed.toLocaleString('vi-VN')} kết quả chờ lên Google Sheet và làm mới thống kê.`
+            : 'Chưa đẩy được kết quả chờ. Hãy kiểm tra lại đường dẫn Apps Script Web App (/exec) và quyền truy cập Anyone.',
+      });
+    } catch (err) {
+      setStatusMessage({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Lỗi khi đẩy kết quả chờ lên Google Sheet.',
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleJsonBackupImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setStatusMessage(null);
+    setBusyAction('json-import');
+    try {
+      const text = await file.text();
+      const res = await importAndMergeBackupJson(text);
+      onDataUpdated({
+        participants: res.participants,
+        analytics: res.analytics,
+        sheetConfig: res.sheetConfig,
+      });
+      setStatusMessage({
+        type: 'success',
+        text: `Đã gộp an toàn ${res.mergedCount.toLocaleString('vi-VN')} kết quả từ tệp "${file.name}"${
+          res.flushedCount > 0
+            ? ` và tự động ghi ${res.flushedCount.toLocaleString('vi-VN')} kết quả lên Google Sheet.`
+            : ' (đã bảo toàn trên trình duyệt; gắn Apps Script hoặc bấm "Ghi điểm lớn nhất & thời gian lên Sheet" để đẩy lên Drive).'
+        }`,
+      });
+    } catch (err) {
+      setStatusMessage({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Lỗi khi nhập tệp JSON sao lưu.',
+      });
+    } finally {
+      setBusyAction(null);
+      e.target.value = '';
     }
   };
 
@@ -517,6 +777,8 @@ export const GoogleSheetsPanel: React.FC<GoogleSheetsPanelProps> = ({
       e.target.value = '';
     }
   };
+
+  const preservationStats = getPreservationStats();
 
   const completedInPayload = pendingSyncParticipants.filter(
     (p) => p.bestScore !== null && p.attempts > 0
@@ -907,19 +1169,40 @@ export const GoogleSheetsPanel: React.FC<GoogleSheetsPanelProps> = ({
         </div>
       </section>
 
-      {/* Section 3: Automatic Real-Time Webhook (Apps Script) & Offline CSV */}
+      {/* Section 3: Automatic Real-Time Webhook (Apps Script) & Result Preservation / Backup */}
+      {!preservationStats.hasValidAppsScript && (
+        <div
+          role="alert"
+          className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950 space-y-1.5"
+        >
+          <p className="font-semibold flex items-center gap-2">
+            <AlertCircle aria-hidden="true" className="w-4 h-4 text-amber-700 shrink-0" />
+            <span>Kích hoạt ghi điểm tự động cho toàn trường (không cần chỉnh GitHub hay đổi link đã công khai)</span>
+          </p>
+          <p className="text-xs text-amber-900 leading-relaxed">
+            Chỉ cần triển khai mã Apps Script bên dưới (chọn <strong>Thực thi với tư cách: Tôi</strong>{' '}
+            và <strong>Ai có quyền truy cập: Bất kỳ ai</strong> để lấy link đuôi{' '}
+            <code className="font-mono">/exec</code>), rồi dán vào ô bên dưới và bấm{' '}
+            <strong>Lưu &amp; Kích hoạt toàn trường</strong> (hoặc dán thẳng link{' '}
+            <code className="font-mono">/exec</code> vào <strong>ô I1</strong> trên tab{' '}
+            <code className="font-mono">HocSinh</code> của Google Sheet). Mọi học sinh và giáo viên mở
+            đúng link công khai cũ sẽ tự động nhận diện và đẩy toàn bộ kết quả lên Google Sheet ngay lập tức.
+          </p>
+        </div>
+      )}
+
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
           <div className="flex items-center gap-2">
             <Code2 aria-hidden="true" className="w-4 h-4 text-blue-700" />
             <h2 className="text-base font-semibold text-slate-900">
-              Tự động ghi ngay khi học sinh nộp bài (Tùy chọn)
+              Tự động ghi ngay khi học sinh nộp bài (Apps Script Web App)
             </h2>
           </div>
           <p className="text-xs text-slate-600 leading-relaxed">
-            Nếu muốn hệ thống tự động đẩy điểm lớn nhất (cột F), thời gian khảo sát mới nhất (cột G)
-            và số lần (cột H) vào file Google Sheet ngay khi người dùng nộp bài, thầy/cô triển khai
-            Google Apps Script Web App và dán link vào đây.
+            Dán đường dẫn Web App Apps Script (đuôi <code>/exec</code>) và bấm kích hoạt — hệ thống sẽ
+            tự lưu link này vào <strong>ô I1</strong> của Google Sheet để toàn bộ người dùng tự đồng bộ
+            không cần cấu hình GitHub Actions.
           </p>
 
           <form onSubmit={handleSaveAppsScriptUrl} className="space-y-3">
@@ -940,8 +1223,25 @@ export const GoogleSheetsPanel: React.FC<GoogleSheetsPanelProps> = ({
                 disabled={busyAction !== null}
                 className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer"
               >
-                Lưu link Apps Script
+                {busyAction === 'save-script' ? 'Đang kích hoạt...' : 'Lưu & Kích hoạt toàn trường'}
               </button>
+              <button
+                type="button"
+                disabled={busyAction !== null || !appsScriptUrl.trim()}
+                onClick={handleTestAppsScript}
+                className="px-3 py-2 text-xs font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 disabled:opacity-50 rounded-lg cursor-pointer"
+              >
+                {busyAction === 'test-script' ? 'Đang kiểm tra...' : 'Kiểm tra kết nối'}
+              </button>
+              {appsScriptUrl.trim() && (
+                <button
+                  type="button"
+                  onClick={handleCopyShareableLink}
+                  className="px-3 py-2 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded-lg cursor-pointer"
+                >
+                  {copiedShareLink ? 'Đã sao chép link chia sẻ!' : 'Sao chép link cho học sinh'}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setShowAppsScriptCode((v) => !v)}
@@ -974,17 +1274,62 @@ export const GoogleSheetsPanel: React.FC<GoogleSheetsPanelProps> = ({
           <div className="flex items-center gap-2">
             <FileSpreadsheet aria-hidden="true" className="w-4 h-4 text-emerald-700" />
             <h2 className="text-base font-semibold text-slate-900">
-              Nhập / Xuất bảng tính CSV dự phòng
+              Bảo toàn kết quả, Sao lưu JSON & Xuất CSV
             </h2>
           </div>
           <p className="text-xs text-slate-600 leading-relaxed">
-            Thầy/cô có thể tải lên tệp CSV xuất từ Google Sheets để cập nhật danh sách lớp/tổ mới
-            hoặc tải xuống tệp CSV đầy đủ cột <strong>Điểm đánh giá (lớn nhất)</strong>,{' '}
-            <strong>Thời gian khảo sát (mới nhất)</strong> và <strong>Số lần khảo sát</strong>.
+            Mọi bài làm trên trình duyệt này đều được ghi vào sổ bảo toàn cục bộ (không bị mất khi tải
+            lại). Thầy/cô có thể đẩy nhanh các kết quả chờ lên Google Sheet, hoặc sao lưu/gộp kết quả
+            từ nhiều máy phòng máy tính thành 1 bản tổng hợp hoàn chỉnh.
           </p>
 
-          <div className="flex flex-wrap items-center gap-3 pt-2">
-            <label className="px-4 py-2.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg flex items-center gap-1.5 cursor-pointer">
+          <div className="rounded-lg bg-slate-50 border border-slate-200 px-3.5 py-2.5 text-xs text-slate-700 flex flex-wrap items-center justify-between gap-2">
+            <span className="tabular-nums">
+              Đang chờ đẩy lên Drive: <strong>{preservationStats.pendingWriteCount}</strong> · Sổ bảo
+              toàn máy này: <strong>{preservationStats.backupCount}</strong>
+            </span>
+            {preservationStats.pendingWriteCount > 0 && preservationStats.hasValidAppsScript && (
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={handleFlushPendingQueue}
+                className="px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 rounded-md cursor-pointer"
+              >
+                {busyAction === 'flush-pending'
+                  ? 'Đang đẩy lên Drive...'
+                  : 'Đẩy ngay kết quả chờ lên Sheet'}
+              </button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 pt-1">
+            <button
+              type="button"
+              onClick={() => {
+                const count = downloadLocalBackupJson();
+                setStatusMessage({
+                  type: 'success',
+                  text: `Đã xuất tệp sao lưu JSON gồm ${count.toLocaleString('vi-VN')} kết quả đã hoàn thành.`,
+                });
+              }}
+              className="px-3.5 py-2 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded-lg flex items-center gap-1.5 cursor-pointer"
+            >
+              <Download aria-hidden="true" className="w-3.5 h-3.5" />
+              <span>Sao lưu JSON kết quả</span>
+            </button>
+
+            <label className="px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg flex items-center gap-1.5 cursor-pointer">
+              <Upload aria-hidden="true" className="w-3.5 h-3.5" />
+              <span>{busyAction === 'json-import' ? 'Đang gộp...' : 'Nhập & Gộp JSON máy khác'}</span>
+              <input
+                type="file"
+                accept=".json,application/json"
+                onChange={handleJsonBackupImport}
+                className="hidden"
+              />
+            </label>
+
+            <label className="px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg flex items-center gap-1.5 cursor-pointer">
               <Upload aria-hidden="true" className="w-3.5 h-3.5" />
               <span>Tải lên CSV nguồn mới</span>
               <input
@@ -998,7 +1343,7 @@ export const GoogleSheetsPanel: React.FC<GoogleSheetsPanelProps> = ({
             <button
               type="button"
               onClick={() => downloadResultsCsvClient()}
-              className="px-4 py-2.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg flex items-center gap-1.5 cursor-pointer"
+              className="px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg flex items-center gap-1.5 cursor-pointer"
             >
               <Download aria-hidden="true" className="w-3.5 h-3.5" />
               <span>Tải xuống CSV kết quả</span>

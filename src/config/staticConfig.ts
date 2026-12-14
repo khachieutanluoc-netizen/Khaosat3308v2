@@ -21,7 +21,8 @@ export const STATIC_DEFAULTS = {
       ? DEFAULT_LIVE_SHEET.sourceLabel
       : `Google Sheet (${(extractSpreadsheetId(CONFIGURED_SHEET_URL) ?? 'nguồn').slice(0, 8)}…)`,
   seedCsvRelativePath: 'assets/aistudio/Kh_o_s_t_6f80aa75',
-  backgroundPollMs: 20_000,
+  backgroundPollMs: 15_000,
+  dashboardPollMs: 10_000,
 } as const;
 
 export function createDefaultSheetConfig(): SheetConfig {

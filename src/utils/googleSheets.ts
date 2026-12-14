@@ -1,8 +1,10 @@
 import {
   formatScoreDisplay,
   formatVietnamDateTime,
+  parseCsvMatrix,
   parseParticipantsCsv,
   parseParticipantsFromMatrix,
+  parseVietnamDateTimeToMs,
 } from './csvParser.ts';
 import type { Participant } from '../types/survey.ts';
 
@@ -133,6 +135,21 @@ function buildNameFallbackKey(p: Pick<Participant, 'targetGroup' | 'unit' | 'ful
   return `${p.targetGroup}|${p.unit.trim().toLowerCase()}|${p.fullName.trim().toLowerCase()}`;
 }
 
+function pickNewestTimestamp(a: string | null | undefined, b: string | null | undefined): string | null {
+  const aTrim = a?.trim() || null;
+  const bTrim = b?.trim() || null;
+  if (!aTrim) return bTrim;
+  if (!bTrim) return aTrim;
+  const aMs = parseVietnamDateTimeToMs(aTrim);
+  const bMs = parseVietnamDateTimeToMs(bTrim);
+  if (Number.isFinite(aMs) && Number.isFinite(bMs)) {
+    return aMs >= bMs ? aTrim : bTrim;
+  }
+  if (Number.isFinite(aMs)) return aTrim;
+  if (Number.isFinite(bMs)) return bTrim;
+  return aTrim;
+}
+
 /**
  * Builds the F:H column matrix (`Điểm đánh giá`, `Thời gian khảo sát`, `Số lần khảo sát`)
  * aligned to each row so writing back to Google Sheets preserves columns A..E untouched,
@@ -141,9 +158,9 @@ function buildNameFallbackKey(p: Pick<Participant, 'targetGroup' | 'unit' | 'ful
 export function buildScoreAndAttemptsRangeValues(
   sheetRows: string[][],
   participantsById: Map<string, Participant>
-): { values: string[][]; updatedCount: number } {
+): { values: Array<Array<string | number>>; updatedCount: number } {
   const parsedFromSheet = parseParticipantsFromMatrix(sheetRows);
-  const output: string[][] = [['Điểm đánh giá', 'Thời gian khảo sát', 'Số lần khảo sát']];
+  const output: Array<Array<string | number>> = [['Điểm đánh giá', 'Thời gian khảo sát', 'Số lần khảo sát']];
   let updatedCount = 0;
 
   // Build unique fallback lookup by (targetGroup, unit, fullName) in case DOB was edited/added on Sheet
@@ -179,7 +196,7 @@ export function buildScoreAndAttemptsRangeValues(
       const mergedBest10 =
         mergedBest !== null ? Number(((mergedBest / 20) * 10).toFixed(2)) : null;
       const mergedAttempts = Math.max(latest.attempts ?? 0, sheetPerson.attempts ?? 0);
-      const mergedSubmittedAt = latest.lastSubmittedAt || sheetPerson.lastSubmittedAt || null;
+      const mergedSubmittedAt = pickNewestTimestamp(latest.lastSubmittedAt, sheetPerson.lastSubmittedAt);
 
       rowToMerged.set(sheetPerson.rowIndex, {
         bestScore: mergedBest,
@@ -203,7 +220,7 @@ export function buildScoreAndAttemptsRangeValues(
       output.push([
         formatScoreDisplay(p.bestScore, p.bestScore10),
         formatVietnamDateTime(p.lastSubmittedAt),
-        String(p.attempts),
+        p.attempts,
       ]);
       updatedCount++;
     } else {
@@ -261,7 +278,7 @@ export async function syncResultsToGoogleSheet(
   const writeRes = await fetch(
     `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
       spreadsheetId
-    )}/values/${encodeURIComponent(writeRange)}?valueInputOption=USER_ENTERED`,
+    )}/values/${encodeURIComponent(writeRange)}?valueInputOption=RAW`,
     {
       method: 'PUT',
       headers: {
@@ -412,7 +429,9 @@ export function buildSingleRowUpsertPlan(
     rowIndex: matched.rowIndex,
     headerNeedsUpdate,
     scoreDisplay: formatScoreDisplay(effectiveBestScore, effectiveBestScore10),
-    timestampDisplay: formatVietnamDateTime(participant.lastSubmittedAt || matched.lastSubmittedAt),
+    timestampDisplay: formatVietnamDateTime(
+      pickNewestTimestamp(participant.lastSubmittedAt, matched.lastSubmittedAt)
+    ),
     attemptsDisplay: String(effectiveAttempts),
     effectiveBestScore,
     effectiveAttempts,
@@ -462,7 +481,7 @@ export async function upsertSingleParticipantResultToGoogleSheet(
     );
   }
 
-  const batchData: Array<{ range: string; values: string[][] }> = [];
+  const batchData: Array<{ range: string; values: Array<Array<string | number>> }> = [];
   if (plan.headerNeedsUpdate) {
     batchData.push({
       range: `${escapedTab}!F1:H1`,
@@ -471,7 +490,7 @@ export async function upsertSingleParticipantResultToGoogleSheet(
   }
   batchData.push({
     range: `${escapedTab}!F${plan.rowIndex}:H${plan.rowIndex}`,
-    values: [[plan.scoreDisplay, plan.timestampDisplay, plan.attemptsDisplay]],
+    values: [[plan.scoreDisplay, plan.timestampDisplay, plan.effectiveAttempts]],
   });
 
   const writeRes = await fetch(
@@ -485,7 +504,7 @@ export async function upsertSingleParticipantResultToGoogleSheet(
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        valueInputOption: 'USER_ENTERED',
+        valueInputOption: 'RAW',
         data: batchData,
       }),
     }
@@ -506,7 +525,7 @@ export async function upsertSingleParticipantResultToGoogleSheet(
  * which supports CORS directly from browsers (including GitHub Pages) and avoids
  * the header-merging bug present in `/gviz/tq?tqx=out:csv`.
  */
-export function buildPublicCsvExportUrl(spreadsheetUrlOrId: string): string {
+export function buildPublicCsvExportUrl(spreadsheetUrlOrId: string, cacheBust?: number): string {
   const spreadsheetId = extractSpreadsheetId(spreadsheetUrlOrId);
   if (!spreadsheetId) {
     throw new Error('Link Google Sheet không hợp lệ. Vui lòng dán đầy đủ đường dẫn bảng tính.');
@@ -517,14 +536,16 @@ export function buildPublicCsvExportUrl(spreadsheetUrlOrId: string): string {
 
   return `https://docs.google.com/spreadsheets/d/${encodeURIComponent(
     spreadsheetId
-  )}/export?format=csv${gid ? `&gid=${encodeURIComponent(gid)}` : ''}`;
+  )}/export?format=csv${gid ? `&gid=${encodeURIComponent(gid)}` : ''}${
+    cacheBust !== undefined ? `&_t=${encodeURIComponent(String(cacheBust))}` : ''
+  }`;
 }
 
 /**
  * Builds the Google Visualization JSON endpoint (`/gviz/tq?tqx=out:json&headers=1`)
  * as a clean CORS-enabled structured JSON fallback for public Google Sheets.
  */
-export function buildPublicGvizJsonUrl(spreadsheetUrlOrId: string): string {
+export function buildPublicGvizJsonUrl(spreadsheetUrlOrId: string, cacheBust?: number): string {
   const spreadsheetId = extractSpreadsheetId(spreadsheetUrlOrId);
   if (!spreadsheetId) {
     throw new Error('Link Google Sheet không hợp lệ. Vui lòng dán đầy đủ đường dẫn bảng tính.');
@@ -535,7 +556,9 @@ export function buildPublicGvizJsonUrl(spreadsheetUrlOrId: string): string {
 
   return `https://docs.google.com/spreadsheets/d/${encodeURIComponent(
     spreadsheetId
-  )}/gviz/tq?tqx=out:json&headers=1${gid ? `&gid=${encodeURIComponent(gid)}` : ''}`;
+  )}/gviz/tq?tqx=out:json&headers=1${gid ? `&gid=${encodeURIComponent(gid)}` : ''}${
+    cacheBust !== undefined ? `&_t=${encodeURIComponent(String(cacheBust))}` : ''
+  }`;
 }
 
 function formatGvizCellValue(cell: { v?: unknown; f?: unknown } | null | undefined): string {
@@ -669,10 +692,12 @@ export function mergeParticipantsProgress(
 
     let mergedLastSubmittedAt = prev.lastSubmittedAt ?? item.lastSubmittedAt;
     if (prev.lastSubmittedAt && item.lastSubmittedAt) {
-      const prevMs = Date.parse(prev.lastSubmittedAt);
-      const itemMs = Date.parse(item.lastSubmittedAt);
+      const prevMs = parseVietnamDateTimeToMs(prev.lastSubmittedAt);
+      const itemMs = parseVietnamDateTimeToMs(item.lastSubmittedAt);
       if (Number.isFinite(prevMs) && Number.isFinite(itemMs)) {
-        mergedLastSubmittedAt = itemMs > prevMs ? item.lastSubmittedAt : prev.lastSubmittedAt;
+        mergedLastSubmittedAt = itemMs >= prevMs ? item.lastSubmittedAt : prev.lastSubmittedAt;
+      } else if (Number.isFinite(itemMs) && !Number.isFinite(prevMs)) {
+        mergedLastSubmittedAt = item.lastSubmittedAt;
       }
     }
 
@@ -689,11 +714,66 @@ export function mergeParticipantsProgress(
 }
 
 /**
- * Reads a public/link-shared Google Sheet directly from the browser (zero backend server).
- * Tries `/export?format=csv` first, then automatically falls back to `/gviz/tq?tqx=out:json&headers=1`.
+ * Scans metadata columns I..Z (column index >= 8) in rows 1..3 of the Google Sheet
+ * for a valid deployed Apps Script Web App URL (`https://script.google.com/macros/s/.../exec`).
+ * Enables zero-GitHub-config automatic activation across all 1,191 users on the existing public URL.
  */
-export async function fetchPublicGoogleSheetDirect(spreadsheetUrlOrId: string): Promise<Participant[]> {
-  const csvUrl = buildPublicCsvExportUrl(spreadsheetUrlOrId);
+export function extractAppsScriptUrlFromMatrix(matrix: string[][]): string | null {
+  const maxRows = Math.min(matrix.length, 3);
+  for (let r = 0; r < maxRows; r++) {
+    const row = matrix[r];
+    if (!Array.isArray(row)) continue;
+    for (let c = 8; c < row.length; c++) {
+      const cell = (row[c] ?? '').trim();
+      if (!cell) continue;
+      const match = cell.match(/https:\/\/script\.google\.com\/(?:a\/[^/\s]+\/)?macros\/s\/[a-zA-Z0-9_-]+\/exec(?:\?[^\s"']*)?/);
+      if (match && validateAppsScriptWebAppUrl(match[0]).valid) {
+        return match[0];
+      }
+    }
+  }
+  return null;
+}
+
+function parseGvizJsonToMatrix(rawText: string): string[][] {
+  const start = rawText.indexOf('{');
+  const end = rawText.lastIndexOf('}');
+  if (start === -1 || end === -1 || end <= start) return [];
+
+  let parsed: {
+    table?: {
+      cols?: Array<{ label?: string }>;
+      rows?: Array<{ c?: Array<{ v?: unknown; f?: unknown } | null> }>;
+    };
+  };
+  try {
+    parsed = JSON.parse(rawText.slice(start, end + 1));
+  } catch {
+    return [];
+  }
+
+  const cols = parsed.table?.cols ?? [];
+  const rows = parsed.table?.rows ?? [];
+  if (cols.length === 0 || rows.length === 0) return [];
+
+  const headerRow = cols.map((c) => String(c.label ?? '').trim());
+  const matrix: string[][] = [headerRow];
+  for (const r of rows) {
+    const cells = Array.isArray(r.c) ? r.c : [];
+    matrix.push(cols.map((_, idx) => formatGvizCellValue(cells[idx])));
+  }
+  return matrix;
+}
+
+/**
+ * Reads a public/link-shared Google Sheet directly from the browser (zero backend server)
+ * and also discovers any Apps Script Web App `/exec` URL published in cell I1 (cols I..Z, rows 1..3).
+ */
+export async function fetchPublicGoogleSheetWithDiscovery(
+  spreadsheetUrlOrId: string
+): Promise<{ participants: Participant[]; discoveredAppsScriptUrl: string | null }> {
+  const cacheBust = Date.now();
+  const csvUrl = buildPublicCsvExportUrl(spreadsheetUrlOrId, cacheBust);
   let lastError: string | null = null;
 
   try {
@@ -706,8 +786,14 @@ export async function fetchPublicGoogleSheetDirect(spreadsheetUrlOrId: string): 
       const contentType = response.headers.get('content-type') || '';
       const text = await response.text();
       if (!contentType.includes('text/html') && !text.trim().startsWith('<!DOCTYPE html')) {
-        const parsed = parseParticipantsCsv(text);
-        if (parsed.length > 0) return parsed;
+        const matrix = parseCsvMatrix(text);
+        const parsed = parseParticipantsFromMatrix(matrix);
+        if (parsed.length > 0) {
+          return {
+            participants: parsed,
+            discoveredAppsScriptUrl: extractAppsScriptUrlFromMatrix(matrix),
+          };
+        }
         lastError = 'Đọc được bảng tính nhưng không có dòng dữ liệu hợp lệ (kiểm tra lại tên cột nguồn).';
       } else {
         lastError =
@@ -722,7 +808,7 @@ export async function fetchPublicGoogleSheetDirect(spreadsheetUrlOrId: string): 
 
   // Secondary CORS-enabled fallback: Google Visualization JSON
   try {
-    const gvizUrl = buildPublicGvizJsonUrl(spreadsheetUrlOrId);
+    const gvizUrl = buildPublicGvizJsonUrl(spreadsheetUrlOrId, cacheBust);
     const res = await fetch(gvizUrl, {
       method: 'GET',
       redirect: 'follow',
@@ -730,8 +816,14 @@ export async function fetchPublicGoogleSheetDirect(spreadsheetUrlOrId: string): 
     });
     if (res.ok) {
       const text = await res.text();
-      const parsed = parseGvizJsonToParticipants(text);
-      if (parsed.length > 0) return parsed;
+      const matrix = parseGvizJsonToMatrix(text);
+      const parsed = parseParticipantsFromMatrix(matrix);
+      if (parsed.length > 0) {
+        return {
+          participants: parsed,
+          discoveredAppsScriptUrl: extractAppsScriptUrlFromMatrix(matrix),
+        };
+      }
     }
   } catch {
     // Fall through to throw primary error
@@ -741,6 +833,15 @@ export async function fetchPublicGoogleSheetDirect(spreadsheetUrlOrId: string): 
     lastError ||
       'Không thể đọc file Google Sheet ở chế độ công khai. Hãy kiểm tra quyền chia sẻ hoặc dùng Apps Script Web App.'
   );
+}
+
+/**
+ * Reads a public/link-shared Google Sheet directly from the browser (zero backend server).
+ * Tries cache-busted `/export?format=csv` first, then automatically falls back to `/gviz/tq?tqx=out:json&headers=1`.
+ */
+export async function fetchPublicGoogleSheetDirect(spreadsheetUrlOrId: string): Promise<Participant[]> {
+  const { participants } = await fetchPublicGoogleSheetWithDiscovery(spreadsheetUrlOrId);
+  return participants;
 }
 
 /**
@@ -777,22 +878,36 @@ export async function fetchParticipantsFromAppsScript(appsScriptUrl: string): Pr
   return participants;
 }
 
-/**
- * Posts a participant's updated max score (col F), latest VN timestamp (col G),
- * and attempt count (col H) directly from the browser to a Google Apps Script Web App (`doPost`).
- * Uses `text/plain;charset=utf-8` to avoid CORS preflight failures.
- */
-export async function postSubmissionToAppsScript(
-  appsScriptUrl: string,
-  participant: Participant
-): Promise<boolean> {
-  const trimmed = appsScriptUrl.trim();
-  if (!/^https:\/\/script\.google\.com\//.test(trimmed)) {
-    return false;
-  }
+export interface AppsScriptPostResult {
+  ok: boolean;
+  row?: number;
+  attempts?: number;
+  bestScoreDisplay?: string;
+  timestampDisplay?: string;
+  error?: string;
+}
 
-  const body = JSON.stringify({
-    action: 'upsertResult',
+export function validateAppsScriptWebAppUrl(rawUrl: string): { valid: boolean; error?: string } {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return { valid: false, error: 'Chưa cấu hình đường dẫn Google Apps Script Web App.' };
+  }
+  if (!/^https:\/\/script\.google\.com\//.test(trimmed)) {
+    return { valid: false, error: 'Đường dẫn Apps Script phải bắt đầu bằng https://script.google.com/...' };
+  }
+  if (/\/dev(?:$|\?)/.test(trimmed)) {
+    return {
+      valid: false,
+      error:
+        'Đường dẫn đang kết thúc bằng "/dev" (chế độ thử nghiệm riêng tư). Hãy triển khai bản chính thức (Web app) có đuôi "/exec".',
+    };
+  }
+  return { valid: true };
+}
+
+export function buildAppsScriptSubmissionItem(participant: Participant, submissionId?: string) {
+  return {
+    submissionId: submissionId || `${participant.id}::${participant.lastSubmittedAt || Date.now()}`,
     targetGroup: participant.targetGroup,
     unit: participant.unit,
     fullName: participant.fullName,
@@ -803,8 +918,32 @@ export async function postSubmissionToAppsScript(
     attempts: participant.attempts,
     submittedAt: participant.lastSubmittedAt,
     latestSubmittedAtDisplay: formatVietnamDateTime(participant.lastSubmittedAt),
+  };
+}
+
+/**
+ * Posts a participant's updated max score (col F), latest VN timestamp (col G),
+ * and attempt count (col H) directly from the browser to a Google Apps Script Web App (`doPost`).
+ * Uses `text/plain;charset=utf-8` to avoid CORS preflight failures and sends `submissionId`
+ * so retries remain idempotent without double-counting attempts.
+ */
+export async function postSubmissionToAppsScript(
+  appsScriptUrl: string,
+  participant: Participant,
+  submissionId?: string
+): Promise<AppsScriptPostResult> {
+  const trimmed = appsScriptUrl.trim();
+  const check = validateAppsScriptWebAppUrl(trimmed);
+  if (!check.valid) {
+    return { ok: false, error: check.error };
+  }
+
+  const body = JSON.stringify({
+    action: 'upsertResult',
+    ...buildAppsScriptSubmissionItem(participant, submissionId),
   });
 
+  let lastError = 'Không nhận được phản hồi từ Google Apps Script.';
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const res = await fetch(trimmed, {
@@ -814,22 +953,229 @@ export async function postSubmissionToAppsScript(
         body,
       });
       if (res.ok) {
+        const text = await res.text();
+        if (text.trim().startsWith('<')) {
+          lastError = 'Apps Script yêu cầu đăng nhập — hãy kiểm tra quyền triển khai "Anyone" (Bất kỳ ai).';
+          continue;
+        }
         try {
-          const parsed = await res.json();
+          const parsed = JSON.parse(text);
           if (parsed && parsed.ok === false) {
-            return false;
+            return {
+              ok: false,
+              error:
+                parsed.reason === 'not_found'
+                  ? 'Không tìm thấy dòng tương ứng trên Google Sheet.'
+                  : String(parsed.error || parsed.reason || 'Apps Script từ chối ghi dữ liệu.'),
+            };
           }
+          return {
+            ok: true,
+            row: typeof parsed?.row === 'number' ? parsed.row : undefined,
+            attempts: typeof parsed?.attempts === 'number' ? parsed.attempts : undefined,
+            bestScoreDisplay:
+              typeof parsed?.bestScoreDisplay === 'string' ? parsed.bestScoreDisplay : undefined,
+            timestampDisplay:
+              typeof parsed?.timestampDisplay === 'string' ? parsed.timestampDisplay : undefined,
+          };
         } catch {
           // Plain text 200 OK still indicates Apps Script received the submission
+          return { ok: true };
         }
-        return true;
+      } else {
+        lastError = `Google Apps Script trả về mã HTTP ${res.status}.`;
       }
     } catch (err) {
+      lastError = err instanceof Error ? err.message : 'Lỗi kết nối mạng tới Apps Script.';
       if (attempt === 1) {
         console.warn('Direct Apps Script write-back skipped/failed:', err);
       }
     }
   }
-  return false;
+  return { ok: false, error: lastError };
 }
+
+export interface AppsScriptBatchPostResult {
+  ok: boolean;
+  succeededIds: string[];
+  failedIds: string[];
+  error?: string;
+}
+
+/**
+ * Sends multiple queued/recovered submissions in one atomic Apps Script POST (`batchUpsertResults`),
+ * automatically falling back to sequential single upserts if an older Apps Script doesn't support batching.
+ */
+export async function postBatchSubmissionsToAppsScript(
+  appsScriptUrl: string,
+  items: Array<{ submissionId: string; participant: Participant }>
+): Promise<AppsScriptBatchPostResult> {
+  const trimmed = appsScriptUrl.trim();
+  const check = validateAppsScriptWebAppUrl(trimmed);
+  if (!check.valid) {
+    return { ok: false, succeededIds: [], failedIds: items.map((i) => i.submissionId), error: check.error };
+  }
+  if (items.length === 0) {
+    return { ok: true, succeededIds: [], failedIds: [] };
+  }
+  if (items.length === 1) {
+    const single = await postSubmissionToAppsScript(trimmed, items[0].participant, items[0].submissionId);
+    return single.ok
+      ? { ok: true, succeededIds: [items[0].submissionId], failedIds: [] }
+      : { ok: false, succeededIds: [], failedIds: [items[0].submissionId], error: single.error };
+  }
+
+  try {
+    const res = await fetch(trimmed, {
+      method: 'POST',
+      redirect: 'follow',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({
+        action: 'batchUpsertResults',
+        items: items.map((i) => buildAppsScriptSubmissionItem(i.participant, i.submissionId)),
+      }),
+    });
+
+    if (res.ok) {
+      const text = await res.text();
+      if (!text.trim().startsWith('<')) {
+        const parsed = JSON.parse(text);
+        if (parsed && parsed.ok === true && Array.isArray(parsed.results)) {
+          const succeededIds: string[] = [];
+          const failedIds: string[] = [];
+          for (const entry of parsed.results) {
+            if (entry?.ok && typeof entry.submissionId === 'string') {
+              succeededIds.push(entry.submissionId);
+            } else if (typeof entry?.submissionId === 'string') {
+              failedIds.push(entry.submissionId);
+            }
+          }
+          if (succeededIds.length + failedIds.length > 0) {
+            return { ok: failedIds.length === 0, succeededIds, failedIds };
+          }
+        }
+      }
+    }
+  } catch {
+    // Fall through to sequential single-item fallback for older Apps Script deployments
+  }
+
+  const succeededIds: string[] = [];
+  const failedIds: string[] = [];
+  let lastError: string | undefined;
+  for (const item of items) {
+    const res = await postSubmissionToAppsScript(trimmed, item.participant, item.submissionId);
+    if (res.ok) {
+      succeededIds.push(item.submissionId);
+    } else {
+      failedIds.push(item.submissionId);
+      lastError = res.error;
+    }
+  }
+  return {
+    ok: failedIds.length === 0,
+    succeededIds,
+    failedIds,
+    error: lastError,
+  };
+}
+
+/**
+ * Verifies live read connectivity to a deployed Google Apps Script Web App (`doGet`).
+ */
+export async function testAppsScriptConnection(
+  appsScriptUrl: string
+): Promise<{ ok: boolean; rowCount: number; completedCount?: number; sheetName?: string; error?: string }> {
+  const trimmed = appsScriptUrl.trim();
+  const check = validateAppsScriptWebAppUrl(trimmed);
+  if (!check.valid) {
+    return { ok: false, rowCount: 0, error: check.error };
+  }
+  try {
+    const sep = trimmed.includes('?') ? '&' : '?';
+    const res = await fetch(`${trimmed}${sep}action=getRoster&_t=${Date.now()}`, {
+      method: 'GET',
+      redirect: 'follow',
+      cache: 'no-store',
+    });
+    if (!res.ok) {
+      return { ok: false, rowCount: 0, error: `HTTP ${res.status} khi kết nối Apps Script.` };
+    }
+    const text = await res.text();
+    if (text.trim().startsWith('<')) {
+      return {
+        ok: false,
+        rowCount: 0,
+        error: 'Web App trả về trang HTML. Kiểm tra lại hàm doGet() và đặt quyền truy cập là "Anyone" (Bất kỳ ai).',
+      };
+    }
+    const data = JSON.parse(text);
+    if (data && data.ok === false) {
+      return {
+        ok: false,
+        rowCount: 0,
+        error: String(data.error || 'Apps Script báo lỗi nội bộ khi đọc bảng tính.'),
+      };
+    }
+    const participants = parseAppsScriptRosterResponse(data);
+    const completedCount = participants.filter((p) => p.bestScore !== null && p.attempts > 0).length;
+    return {
+      ok: participants.length > 0,
+      rowCount: participants.length,
+      completedCount,
+      sheetName: typeof data?.sheetName === 'string' ? data.sheetName : undefined,
+      error:
+        participants.length === 0
+          ? 'Kết nối được nhưng không đọc được dòng danh sách hợp lệ.'
+          : undefined,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      rowCount: 0,
+      error: err instanceof Error ? err.message : 'Lỗi kết nối tới Apps Script.',
+    };
+  }
+}
+
+/**
+ * Registers the validated Apps Script Web App `/exec` URL directly into cell I1
+ * of the target Google Sheet via `doPost({ action: 'registerScriptUrl' })` so every
+ * student and teacher opening the existing public GitHub Pages URL discovers it automatically.
+ */
+export async function registerAppsScriptUrlInSheet(
+  appsScriptUrl: string
+): Promise<{ ok: boolean; error?: string }> {
+  const trimmed = appsScriptUrl.trim();
+  const check = validateAppsScriptWebAppUrl(trimmed);
+  if (!check.valid) {
+    return { ok: false, error: check.error };
+  }
+  try {
+    const res = await fetch(trimmed, {
+      method: 'POST',
+      redirect: 'follow',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({
+        action: 'registerScriptUrl',
+        appsScriptUrl: trimmed,
+      }),
+    });
+    if (!res.ok) {
+      return { ok: false, error: `HTTP ${res.status}` };
+    }
+    const text = await res.text();
+    if (text.trim().startsWith('<')) {
+      return { ok: false, error: 'Web App chưa cấp quyền Anyone.' };
+    }
+    const parsed = JSON.parse(text);
+    return { ok: Boolean(parsed?.ok), error: parsed?.error ? String(parsed.error) : undefined };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Không thể ghi link tự động vào ô I1.',
+    };
+  }
+}
+
 

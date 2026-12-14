@@ -135,16 +135,68 @@ export function formatVietnamDateTime(value: string | null | undefined): string 
   return `${get('day')}/${get('month')}/${get('year')} ${get('hour')}:${get('minute')}:${get('second')}`;
 }
 
+/**
+ * Parses either an ISO-8601 timestamp or a Vietnam-locale timestamp
+ * (`DD/MM/YYYY HH:mm:ss`, `DD/MM/YYYY HH:mm`, `DD-MM-YYYY HH:mm:ss`, or `DD/MM/YYYY`)
+ * into UTC epoch milliseconds (treating local VN strings as UTC+7).
+ * Prevents `Date.parse("02/12/2026")` from misinterpreting DD/MM/YYYY as US MM/DD/YYYY.
+ */
+export function parseVietnamDateTimeToMs(value: string | null | undefined): number {
+  if (!value) return Number.NaN;
+  const trimmed = value.trim();
+  if (!trimmed) return Number.NaN;
+
+  const vnMatch = trimmed.match(
+    /^(\d{1,2})[/-](\d{1,2})[/-](\d{4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/
+  );
+  if (vnMatch) {
+    const day = Number(vnMatch[1]);
+    const month = Number(vnMatch[2]);
+    const year = Number(vnMatch[3]);
+    const hour = vnMatch[4] !== undefined ? Number(vnMatch[4]) : 0;
+    const minute = vnMatch[5] !== undefined ? Number(vnMatch[5]) : 0;
+    const second = vnMatch[6] !== undefined ? Number(vnMatch[6]) : 0;
+    if (month < 1 || month > 12 || day < 1 || day > 31) return Number.NaN;
+    // Asia/Ho_Chi_Minh is fixed UTC+7 (no DST)
+    return Date.UTC(year, month - 1, day, hour - 7, minute, second);
+  }
+
+  return Date.parse(trimmed);
+}
+
 export function parseNumericScore(raw: string | undefined): { score20: number | null; score10: number | null } {
   if (!raw) return { score20: null, score10: null };
-  const cleaned = raw.trim().replace(',', '.');
+  const cleaned = raw.trim().replace(/,/g, '.');
   if (!cleaned) return { score20: null, score10: null };
 
-  // Support "18/20", "18/20 (9đ)", "18/20 (9.5đ)"
-  const fractionMatch = cleaned.match(/^(\d+(?:\.\d+)?)\s*\/\s*20(?:\b|\s|\(|$)/);
-  if (fractionMatch) {
-    const s20 = Math.min(20, Math.max(0, Math.round(Number(fractionMatch[1]))));
+  // Support "18/20", "18/20 (9đ)", "18/20 (9.5đ)", "18/20 câu"
+  const fraction20Match = cleaned.match(/^(\d+(?:\.\d+)?)\s*\/\s*20(?:\b|\s|\(|$)/i);
+  if (fraction20Match) {
+    const s20 = Math.min(20, Math.max(0, Math.round(Number(fraction20Match[1]))));
     return { score20: s20, score10: Number(((s20 / 20) * 10).toFixed(2)) };
+  }
+
+  // Support "9/10", "8.5/10"
+  const fraction10Match = cleaned.match(/^(\d+(?:\.\d+)?)\s*\/\s*10(?:\b|\s|\(|$)/i);
+  if (fraction10Match) {
+    const raw10 = Math.min(10, Math.max(0, Number(fraction10Match[1])));
+    const score10 = Number(raw10.toFixed(2));
+    const score20 = Math.min(20, Math.max(0, Math.round((score10 / 10) * 20)));
+    return { score20, score10 };
+  }
+
+  // Support "9đ", "8.5 đ", "8.5 điểm"
+  const unitScoreMatch = cleaned.match(/^(\d+(?:\.\d+)?)\s*(?:đ|d|điểm|diem)(?:\s|$|\))/i);
+  if (unitScoreMatch) {
+    const num = Number(unitScoreMatch[1]);
+    if (Number.isFinite(num) && num >= 0) {
+      if (num <= 10) {
+        const score10 = Number(num.toFixed(2));
+        return { score20: Math.min(20, Math.round((score10 / 10) * 20)), score10 };
+      }
+      const score20 = Math.min(20, Math.round(num));
+      return { score20, score10: Number(((score20 / 20) * 10).toFixed(2)) };
+    }
   }
 
   const num = Number(cleaned);
@@ -187,12 +239,15 @@ export function parseParticipantsFromMatrix(matrix: string[][]): Participant[] {
   const dobIdx = findColumnIndex(headers, ['ngày sinh', 'sinh'], 3);
   const genderIdx = findColumnIndex(headers, ['giới tính', 'giới'], 4);
   const scoreIdx = findColumnIndex(headers, ['điểm đánh giá', 'điểm cao nhất', 'điểm'], 5);
-  const submittedAtIdx = findOptionalColumnIndex(headers, [
+  const detectedSubmittedAtIdx = findOptionalColumnIndex(headers, [
     'thời gian khảo sát',
     'thời gian',
     'ngày khảo sát',
   ]);
-  const attemptsIdx = findOptionalColumnIndex(headers, ['số lần khảo sát', 'số lần', 'lượt']);
+  const detectedAttemptsIdx = findOptionalColumnIndex(headers, ['số lần khảo sát', 'số lần', 'lượt']);
+  // Fallback to canonical columns G (6) and H (7) if sheet headers in G1/H1 are blank
+  const submittedAtIdx = detectedSubmittedAtIdx >= 0 ? detectedSubmittedAtIdx : 6;
+  const attemptsIdx = detectedAttemptsIdx >= 0 ? detectedAttemptsIdx : 7;
 
   const seenKeys = new Map<string, number>();
   const participants: Participant[] = [];
@@ -209,12 +264,16 @@ export function parseParticipantsFromMatrix(matrix: string[][]): Participant[] {
     const gender = (row[genderIdx] ?? '').trim();
 
     const parsedScore = parseNumericScore(row[scoreIdx]);
-    const rawSubmittedAt = submittedAtIdx >= 0 ? (row[submittedAtIdx] ?? '').trim() : '';
-    const rawAttempts = attemptsIdx >= 0 ? (row[attemptsIdx] ?? '').trim() : '';
+    const rawSubmittedAt = (row[submittedAtIdx] ?? '').trim();
+    const rawAttempts = (row[attemptsIdx] ?? '').trim();
 
     let attempts = Number.parseInt(rawAttempts, 10);
     if (!Number.isFinite(attempts) || attempts < 0) {
-      attempts = parsedScore.score20 !== null ? 1 : 0;
+      attempts = 0;
+    }
+    // Guarantee any row with a recorded score counts as at least 1 completed attempt
+    if (parsedScore.score20 !== null && attempts === 0) {
+      attempts = 1;
     }
 
     const dedupeKey = `${targetGroup}|${unit}|${fullName}|${dob}`;

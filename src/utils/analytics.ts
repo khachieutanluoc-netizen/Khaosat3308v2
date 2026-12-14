@@ -187,7 +187,7 @@ export function computeDashboardAnalytics(participants: Participant[]): Dashboar
     },
     {
       key: 'passed',
-      label: 'Đạt yêu cầu (15–17 câu)',
+      label: 'Đạt yêu cầu (ngưỡng đạt – 17 câu)',
       count: passedOnlyCount,
       percentage: pct(passedOnlyCount),
       color: '#2563EB',

@@ -198,7 +198,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             {analytics.pendingCount.toLocaleString('vi-VN')}
           </p>
           <p className="mt-1 text-xs text-slate-500 tabular-nums">
-            Còn {(100 - analytics.completionRate).toFixed(1)}% cần đôn đốc
+            Còn{' '}
+            {analytics.totalParticipants > 0
+              ? ((analytics.pendingCount / analytics.totalParticipants) * 100).toFixed(1)
+              : '0.0'}
+            % cần đôn đốc
           </p>
         </div>
 

@@ -11,10 +11,11 @@ import {
 import { formatUnitLabel } from '../utils/analytics';
 import { formatVietnamDateTime } from '../utils/csvParser';
 import type { ExamSubmissionResult } from '../types/survey';
+import type { DriveSyncStatus } from '../services/staticDataService';
 
 interface ResultReviewViewProps {
   result: ExamSubmissionResult;
-  syncedToAppsScript: boolean;
+  syncStatus: DriveSyncStatus;
   onRetakeExam: () => void;
   onGoToDashboard: () => void;
   onChangeParticipant: () => void;
@@ -24,7 +25,7 @@ type ReviewFilter = 'all' | 'incorrect' | 'correct';
 
 export const ResultReviewView: React.FC<ResultReviewViewProps> = ({
   result,
-  syncedToAppsScript,
+  syncStatus,
   onRetakeExam,
   onGoToDashboard,
   onChangeParticipant,
@@ -152,10 +153,12 @@ export const ResultReviewView: React.FC<ResultReviewViewProps> = ({
         {/* Save confirmation & actions */}
         <div className="pt-6 flex flex-wrap items-center justify-between gap-4">
           <div className="text-xs text-slate-500 space-y-0.5">
-            <p>
-              {syncedToAppsScript
-                ? 'Đã tự động ghi nhận điểm lớn nhất, thời gian khảo sát mới nhất và số lần vào Google Sheets.'
-                : 'Đã tự động ghi nhận điểm lớn nhất, thời gian khảo sát mới nhất và số lần vào hệ thống.'}
+            <p data-testid="drive-sync-status">
+              {syncStatus === 'synced'
+                ? 'Đã tự động đồng bộ điểm lớn nhất, thời gian khảo sát mới nhất và số lần lên Google Sheet trên Drive.'
+                : syncStatus === 'queued'
+                ? 'Kết quả đã được bảo toàn trên thiết bị và hệ thống đang tự động thử đồng bộ lại lên Google Sheet trên Drive.'
+                : 'Kết quả đã được bảo toàn an toàn trên thiết bị này và cập nhật ngay vào thống kê (chưa cấu hình link Apps Script Web App để tự động ghi về Google Sheet chung).'}
             </p>
             <p data-testid="latest-submitted-at" className="font-mono text-slate-600 tabular-nums">
               Thời gian khảo sát mới nhất: {latestTimeFormatted}

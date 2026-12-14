@@ -25,6 +25,10 @@ jobs:
       - name: Install dependencies
         run: bun install
       - name: Build with Vite
+        env:
+          VITE_GOOGLE_SHEET_URL: ${{ vars.VITE_GOOGLE_SHEET_URL || secrets.VITE_GOOGLE_SHEET_URL }}
+          VITE_GOOGLE_SHEET_NAME: ${{ vars.VITE_GOOGLE_SHEET_NAME }}
+          VITE_APPS_SCRIPT_URL: ${{ vars.VITE_APPS_SCRIPT_URL || secrets.VITE_APPS_SCRIPT_URL }}
         run: bun run build -- --base=/Khaosat3308v2/
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3

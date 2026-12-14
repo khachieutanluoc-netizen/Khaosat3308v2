@@ -8,9 +8,12 @@ import { DashboardView } from './components/DashboardView';
 import { GoogleSheetsPanel } from './components/GoogleSheetsPanel';
 import { createDefaultSheetConfig, STATIC_DEFAULTS } from './config/staticConfig';
 import {
-  reloadFromLocalStorageIfChanged,
+  flushPendingWriteQueue,
+  sendPendingWritesViaBeacon,
   submitExamStatic,
+  subscribeCrossTabSync,
   syncStaticSurveyData,
+  type DriveSyncStatus,
 } from './services/staticDataService';
 import { generateShuffledExam } from './utils/quizEngine';
 import { getAccessToken, googleSignIn, initAuth, logout } from './services/googleAuth';
@@ -45,7 +48,7 @@ export default function App() {
   const [activeQuestions, setActiveQuestions] = useState<ShuffledQuestion[]>([]);
   const [isSubmittingExam, setIsSubmittingExam] = useState(false);
   const [latestResult, setLatestResult] = useState<ExamSubmissionResult | null>(null);
-  const [lastSyncedAppsScript, setLastSyncedAppsScript] = useState(false);
+  const [lastSyncStatus, setLastSyncStatus] = useState<DriveSyncStatus>('local-only');
 
   // Google Auth State (only used inside private ?admin=1 panel; strictly in-memory token)
   const [googleUser, setGoogleUser] = useState<User | null>(null);
@@ -54,6 +57,7 @@ export default function App() {
 
   const modeRef = useRef<AppMode>(mode);
   modeRef.current = mode;
+  const prevTabRef = useRef<ActiveTab>(activeTab);
   const pendingRealtimeRefreshRef = useRef(false);
 
   const loadBootstrap = useCallback(async (isSilent = false) => {
@@ -83,7 +87,17 @@ export default function App() {
     loadBootstrap(false);
   }, [loadBootstrap]);
 
-  // Automatic silent background sync: periodic direct Google Sheet/Apps Script polling + tab focus + cross-tab storage
+  // Instant silent Drive sync whenever switching tabs (e.g., entering Dashboard)
+  useEffect(() => {
+    if (prevTabRef.current !== activeTab) {
+      prevTabRef.current = activeTab;
+      if (modeRef.current !== 'exam') {
+        loadBootstrap(true);
+      }
+    }
+  }, [activeTab, loadBootstrap]);
+
+  // Automatic silent background sync: faster polling on Dashboard (10s), cross-tab BroadcastChannel, online retry flush
   useEffect(() => {
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
@@ -96,20 +110,28 @@ export default function App() {
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
-    const handleStorageChange = () => {
+    const handleOnline = () => {
+      if (modeRef.current === 'exam') {
+        flushPendingWriteQueue().catch(() => {});
+        pendingRealtimeRefreshRef.current = true;
+        return;
+      }
+      loadBootstrap(true);
+    };
+    window.addEventListener('online', handleOnline);
+
+    const unsubscribeCrossTab = subscribeCrossTabSync((updated) => {
       if (modeRef.current === 'exam') {
         pendingRealtimeRefreshRef.current = true;
         return;
       }
-      const updated = reloadFromLocalStorageIfChanged();
-      if (updated) {
-        setParticipants(updated.participants);
-        setAnalytics(updated.analytics);
-        setSheetConfig(updated.sheetConfig);
-      }
-    };
-    window.addEventListener('storage', handleStorageChange);
+      setParticipants(updated.participants);
+      setAnalytics(updated.analytics);
+      setSheetConfig(updated.sheetConfig);
+    });
 
+    const intervalMs =
+      activeTab === 'dashboard' ? STATIC_DEFAULTS.dashboardPollMs : STATIC_DEFAULTS.backgroundPollMs;
     const pollInterval = window.setInterval(() => {
       if (document.visibilityState !== 'visible') return;
       if (modeRef.current === 'exam') {
@@ -117,14 +139,21 @@ export default function App() {
         return;
       }
       loadBootstrap(true);
-    }, STATIC_DEFAULTS.backgroundPollMs);
+    }, intervalMs);
+
+    const handlePageHide = () => {
+      sendPendingWritesViaBeacon();
+    };
+    window.addEventListener('pagehide', handlePageHide);
 
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.removeEventListener('storage', handleStorageChange);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('pagehide', handlePageHide);
+      unsubscribeCrossTab();
       window.clearInterval(pollInterval);
     };
-  }, [loadBootstrap]);
+  }, [activeTab, loadBootstrap]);
 
   // Flush any queued sync update immediately when exiting exam mode
   useEffect(() => {
@@ -176,7 +205,7 @@ export default function App() {
     setActiveParticipant(participant);
     setActiveQuestions(shuffled);
     setLatestResult(null);
-    setLastSyncedAppsScript(false);
+    setLastSyncStatus('local-only');
     setMode('exam');
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
   };
@@ -200,7 +229,7 @@ export default function App() {
       });
 
       setLatestResult(data.result);
-      setLastSyncedAppsScript(data.syncedToAppsScript);
+      setLastSyncStatus(data.syncStatus);
       setAnalytics(data.analytics);
       setActiveParticipant(data.participantSummary);
       setParticipants((prev) =>
@@ -208,6 +237,11 @@ export default function App() {
       );
       setMode('result');
       window.scrollTo({ top: 0, behavior: 'smooth' });
+
+      // Pull fresh multi-device stats right after Drive confirms write
+      if (data.syncStatus === 'synced') {
+        loadBootstrap(true);
+      }
     } catch (err) {
       console.error('Submission error:', err);
       setLoadError(err instanceof Error ? err.message : 'Lỗi nộp bài.');
@@ -311,7 +345,7 @@ export default function App() {
               {activeTab === 'survey' && mode === 'result' && latestResult && (
                 <ResultReviewView
                   result={latestResult}
-                  syncedToAppsScript={lastSyncedAppsScript}
+                  syncStatus={lastSyncStatus}
                   onRetakeExam={() => {
                     if (activeParticipant) startNewExamFor(activeParticipant);
                   }}
