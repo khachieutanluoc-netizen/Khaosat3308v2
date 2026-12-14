@@ -8,7 +8,9 @@ const viteEnv: Record<string, string | undefined> =
 
 const CONFIGURED_SHEET_URL = (viteEnv.VITE_GOOGLE_SHEET_URL || DEFAULT_LIVE_SHEET.spreadsheetUrl).trim();
 const CONFIGURED_SHEET_NAME = (viteEnv.VITE_GOOGLE_SHEET_NAME || DEFAULT_LIVE_SHEET.sheetName).trim();
-const CONFIGURED_APPS_SCRIPT_URL = (viteEnv.VITE_APPS_SCRIPT_URL || '').trim();
+const DEFAULT_APPS_SCRIPT_URL =
+  'https://script.google.com/macros/s/AKfycbzNpsNz1a4zZQVA2pwc_aLilxs-7fnv169iAa5iQYOJARHY9f5IksVDLr0RJdxH8cg41w/exec';
+const CONFIGURED_APPS_SCRIPT_URL = (viteEnv.VITE_APPS_SCRIPT_URL || DEFAULT_APPS_SCRIPT_URL).trim();
 
 export const STATIC_DEFAULTS = {
   spreadsheetUrl: CONFIGURED_SHEET_URL,
